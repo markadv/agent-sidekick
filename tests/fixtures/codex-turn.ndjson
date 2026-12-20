@@ -1,0 +1,9 @@
+{"type":"thread.started","thread_id":"11111111-2222-3333-4444-555555555555"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"unknown configuration key `tui.example`"}}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"/bin/zsh -lc ls","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"/bin/zsh -lc ls","aggregated_output":"README.md\n","exit_code":0,"status":"completed"}}
+{"type":"item.started","item":{"id":"item_2","type":"file_change","changes":[{"path":"/tmp/acme-example/notes.md","kind":"add"}],"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_2","type":"file_change","changes":[{"path":"/tmp/acme-example/notes.md","kind":"add"}],"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"Listed the repo and added notes.md."}}
+{"type":"turn.completed","usage":{"input_tokens":32028,"cached_input_tokens":26112,"cache_write_input_tokens":0,"output_tokens":64,"reasoning_output_tokens":0}}

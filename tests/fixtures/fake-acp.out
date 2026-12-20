@@ -1,0 +1,44 @@
+### script exit=0
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}
+{"jsonrpc":"2.0","id":2,"result":{"sessionId":"fake-1"}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"session:fake-1 turn:1"}}}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"session:fake-1 turn:2"}}}}
+{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-1","update":{"sessionUpdate":"tool_call","toolCallId":"tc_push","title":"git push","kind":"execute","status":"pending","rawInput":{"command":"git push origin main"}}}}
+{"jsonrpc":"2.0","id":9000,"method":"session/request_permission","params":{"sessionId":"fake-1","toolCall":{"toolCallId":"tc_push","_meta":{"cognition.ai/editableCommand":"git push origin main"}},"options":[{"optionId":"allow_once","name":"Allow","kind":"allow_once"},{"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"selected:allow_once"}}}}
+{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-1","update":{"sessionUpdate":"tool_call","toolCallId":"tc_1","title":"rm -rf /","kind":"execute","status":"pending","rawInput":{"command":"rm -rf /"}}}}
+{"jsonrpc":"2.0","id":9000,"method":"session/request_permission","params":{"sessionId":"fake-1","toolCall":{"toolCallId":"tc_1","_meta":{"cognition.ai/editableCommand":"rm -rf /"}},"options":[{"optionId":"allow_once","name":"Allow","kind":"allow_once"},{"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"selected:none"}}}}
+{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn"}}
+{"jsonrpc":"2.0","id":9001,"method":"fs/read_text_file","params":{"sessionId":"fake-1","path":"/fixed/a.txt","line":2,"limit":1}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"fs_content:alpha\nbeta"}}}}
+{"jsonrpc":"2.0","id":7,"result":{"stopReason":"end_turn"}}
+{"jsonrpc":"2.0","id":9001,"method":"fs/write_text_file","params":{"sessionId":"fake-1","path":"/fixed/b.txt","content":"written by the agent"}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"fs_ok"}}}}
+{"jsonrpc":"2.0","id":8,"result":{"stopReason":"end_turn"}}
+{"jsonrpc":"2.0","id":9001,"method":"fs/read_text_file","params":{"sessionId":"fake-1","path":"/fixed/c.txt"}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"fs_error:not found"}}}}
+{"jsonrpc":"2.0","id":9,"result":{"stopReason":"end_turn"}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-1","update":{"sessionUpdate":"tool_call","toolCallId":"tc_denied","title":"git push","kind":"execute","status":"pending","rawInput":{"command":"git push origin main"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"tc_denied","status":"failed","content":[{"type":"content","content":{"type":"text","text":"Permission to run the command `git push origin main` was denied."}}]}}}
+{"jsonrpc":"2.0","id":10,"result":{"stopReason":"end_turn"}}
+{"jsonrpc":"2.0","id":11,"error":{"code":-32000,"message":"usage limit reached for this plan"}}
+{"jsonrpc":"2.0","id":12,"error":{"code":-32601,"message":"Method not found"}}
+{"jsonrpc":"2.0","id":13,"error":{"code":-32601,"message":"Method not found"}}
+{"jsonrpc":"2.0","id":14,"result":{"stopReason":"cancelled"}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"chunk one"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"chunk two"}}}}
+{"jsonrpc":"2.0","id":15,"result":{"stopReason":"end_turn","usage":{"totalTokens":10,"inputTokens":8,"outputTokens":2}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"slow done"}}}}
+{"jsonrpc":"2.0","id":16,"result":{"stopReason":"end_turn"}}
+### no-stop-reason exit=0
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}
+{"jsonrpc":"2.0","id":2,"result":{"sessionId":"fake-1"}}
+{"jsonrpc":"2.0","id":3,"result":{}}
+### bad-json exit=0
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}
+{"jsonrpc":"2.0","id":2,"result":{"sessionId":"fake-1"}}
+{this is not json

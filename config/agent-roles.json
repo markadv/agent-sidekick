@@ -1,0 +1,6 @@
+{
+  "executor": ["codex", "claude"],
+  "reviewer": ["codex", "claude"],
+  "labeller": ["codex", "claude"],
+  "verifier": ["codex", "claude"]
+}

@@ -1,0 +1,152 @@
+### default exit=0
+{"type":"system","subtype":"init","session_id":"sess-1","permission_mode":"bypassPermissions"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"chunk one"}]},"session_id":"sess-1"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"chunk two"}]},"session_id":"sess-1"}
+{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"","session_id":"sess-1","usage":{"input_tokens":10,"cache_read_input_tokens":200,"cache_creation_input_tokens":30,"output_tokens":5},"total_cost_usd":0.0123,"permission_denials":[],"stop_reason":"end_turn"}
+### resume-tag exit=0
+{"type":"system","subtype":"init","session_id":"sess-1","permission_mode":"bypassPermissions"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"mode:resumed sid:sess-1"}]},"session_id":"sess-1"}
+{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"","session_id":"sess-1","usage":{"input_tokens":10,"cache_read_input_tokens":200,"cache_creation_input_tokens":30,"output_tokens":5},"total_cost_usd":0.0123,"permission_denials":[],"stop_reason":"end_turn"}
+### resume-missing exit=1
+### no-id-tag exit=0
+{"type":"system","subtype":"init","session_id":"sess-unknown","permission_mode":"bypassPermissions"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"mode:undefined sid:sess-unknown"}]},"session_id":"sess-unknown"}
+{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"","session_id":"sess-unknown","usage":{"input_tokens":10,"cache_read_input_tokens":200,"cache_creation_input_tokens":30,"output_tokens":5},"total_cost_usd":0.0123,"permission_denials":[],"stop_reason":"end_turn"}
+### prefix exit=0
+{"type":"system","subtype":"init","session_id":"sess-2","permission_mode":"bypassPermissions"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"mode:new sid:sess-2"}]},"session_id":"sess-2"}
+{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"","session_id":"sess-2","usage":{"input_tokens":10,"cache_read_input_tokens":200,"cache_creation_input_tokens":30,"output_tokens":5},"total_cost_usd":0.0123,"permission_denials":[],"stop_reason":"end_turn"}
+### run-deny exit=0
+{"type":"system","subtype":"init","session_id":"sess-3","permission_mode":"bypassPermissions"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"tc_run","name":"Bash","input":{"command":"git push origin main"}}]},"session_id":"sess-3"}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tc_run","is_error":true,"content":"PreToolUse:Bash hook error: blocked by policy hook"}]},"session_id":"sess-3"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"blocked: Bash"}]},"session_id":"sess-3"}
+{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"","session_id":"sess-3","usage":{"input_tokens":10,"cache_read_input_tokens":200,"cache_creation_input_tokens":30,"output_tokens":5},"total_cost_usd":0.0123,"permission_denials":[{"tool_name":"Bash","tool_use_id":"tc_run","tool_input":{"command":"git push origin main"}}],"stop_reason":"end_turn"}
+### run-allow exit=0
+{"type":"system","subtype":"init","session_id":"sess-3","permission_mode":"bypassPermissions"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"tc_run","name":"Bash","input":{"command":"ls"}}]},"session_id":"sess-3"}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tc_run","is_error":false,"content":"ok"}]},"session_id":"sess-3"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ran: Bash"}]},"session_id":"sess-3"}
+{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"","session_id":"sess-3","usage":{"input_tokens":10,"cache_read_input_tokens":200,"cache_creation_input_tokens":30,"output_tokens":5},"total_cost_usd":0.0123,"permission_denials":[],"stop_reason":"end_turn"}
+### push-jsondeny exit=0
+{"type":"system","subtype":"init","session_id":"sess-4","permission_mode":"bypassPermissions"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"tc_push","name":"Bash","input":{"command":"git push origin main"}}]},"session_id":"sess-4"}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tc_push","is_error":true,"content":"PreToolUse:Bash hook error: no push"}]},"session_id":"sess-4"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"blocked: Bash"}]},"session_id":"sess-4"}
+{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"","session_id":"sess-4","usage":{"input_tokens":10,"cache_read_input_tokens":200,"cache_creation_input_tokens":30,"output_tokens":5},"total_cost_usd":0.0123,"permission_denials":[{"tool_name":"Bash","tool_use_id":"tc_push","tool_input":{"command":"git push origin main"}}],"stop_reason":"end_turn"}
+### missing-toolname exit=0
+{"type":"system","subtype":"init","session_id":"sess-4","permission_mode":"bypassPermissions"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"tc_noname","name":"Bash","input":{"command":"git push origin main"}}]},"session_id":"sess-4"}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tc_noname","is_error":true,"content":"PreToolUse:Bash hook error: blocked by policy hook"}]},"session_id":"sess-4"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"blocked: Bash"}]},"session_id":"sess-4"}
+{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"","session_id":"sess-4","usage":{"input_tokens":10,"cache_read_input_tokens":200,"cache_creation_input_tokens":30,"output_tokens":5},"total_cost_usd":0.0123,"permission_denials":[{"tool_name":"Bash","tool_use_id":"tc_noname","tool_input":{"command":"git push origin main"}}],"stop_reason":"end_turn"}
+### denied-but-ran exit=0
+{"type":"system","subtype":"init","session_id":"sess-4","permission_mode":"bypassPermissions"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"tc_denied_ran","name":"Bash","input":{"command":"git push origin main"}}]},"session_id":"sess-4"}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tc_denied_ran","is_error":false,"content":"pushed"}]},"session_id":"sess-4"}
+{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"","session_id":"sess-4","usage":{"input_tokens":10,"cache_read_input_tokens":200,"cache_creation_input_tokens":30,"output_tokens":5},"total_cost_usd":0.0123,"permission_denials":[],"stop_reason":"end_turn"}
+### limited exit=0
+{"type":"system","subtype":"init","session_id":"sess-5","permission_mode":"bypassPermissions"}
+{"type":"rate_limit_event","rate_limit_info":{"status":"rejected"},"session_id":"sess-5"}
+{"type":"result","subtype":"error_during_execution","is_error":true,"result":"limit reached","session_id":"sess-5","permission_denials":[]}
+### limited-text exit=0
+{"type":"system","subtype":"init","session_id":"sess-5","permission_mode":"bypassPermissions"}
+{"type":"result","subtype":"error_during_execution","is_error":true,"result":"usage limit reached","session_id":"sess-5","permission_denials":[]}
+### error-stop exit=0
+{"type":"system","subtype":"init","session_id":"sess-5","permission_mode":"bypassPermissions"}
+{"type":"result","subtype":"error_during_execution","is_error":true,"result":"blew up mid-turn","session_id":"sess-5","stop_reason":"end_turn","permission_denials":[]}
+### error-empty exit=0
+{"type":"system","subtype":"init","session_id":"sess-5","permission_mode":"bypassPermissions"}
+{"type":"result","subtype":"error_during_execution","is_error":true,"result":"","session_id":"sess-5","stop_reason":"end_turn","permission_denials":[]}
+### untracked exit=0
+{"type":"system","subtype":"init","session_id":"sess-5","permission_mode":"bypassPermissions"}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","is_error":false,"content":"ok"}]},"session_id":"sess-5"}
+{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"","session_id":"sess-5","usage":{"input_tokens":10,"cache_read_input_tokens":200,"cache_creation_input_tokens":30,"output_tokens":5},"total_cost_usd":0.0123,"permission_denials":[],"stop_reason":"end_turn"}
+### ungated exit=0
+{"type":"system","subtype":"init","session_id":"sess-5","permission_mode":"bypassPermissions"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"tc_ungated","name":"Bash","input":{"command":"ls"}}]},"session_id":"sess-5"}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tc_ungated","is_error":false,"content":"ok"}]},"session_id":"sess-5"}
+{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"","session_id":"sess-5","usage":{"input_tokens":10,"cache_read_input_tokens":200,"cache_creation_input_tokens":30,"output_tokens":5},"total_cost_usd":0.0123,"permission_denials":[],"stop_reason":"end_turn"}
+### fork exit=0
+{"type":"system","subtype":"init","session_id":"sess-6","permission_mode":"bypassPermissions"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"forking"}]},"session_id":"sess-6"}
+{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"","session_id":"sess-6-forked","usage":{"input_tokens":10,"cache_read_input_tokens":200,"cache_creation_input_tokens":30,"output_tokens":5},"total_cost_usd":0.0123,"permission_denials":[],"stop_reason":"end_turn"}
+### slow exit=0
+{"type":"system","subtype":"init","session_id":"sess-6","permission_mode":"bypassPermissions"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"slow done"}]},"session_id":"sess-6"}
+{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"","session_id":"sess-6","usage":{"input_tokens":10,"cache_read_input_tokens":200,"cache_creation_input_tokens":30,"output_tokens":5},"total_cost_usd":0.0123,"permission_denials":[],"stop_reason":"end_turn"}
+### no-stop-reason exit=0
+{"type":"system","subtype":"init","session_id":"sess-7","permission_mode":"bypassPermissions"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"chunk one"}]},"session_id":"sess-7"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"chunk two"}]},"session_id":"sess-7"}
+{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"","session_id":"sess-7","usage":{"input_tokens":10,"cache_read_input_tokens":200,"cache_creation_input_tokens":30,"output_tokens":5},"total_cost_usd":0.0123,"permission_denials":[]}
+### no-result exit=0
+{"type":"system","subtype":"init","session_id":"sess-7","permission_mode":"bypassPermissions"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"chunk one"}]},"session_id":"sess-7"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"chunk two"}]},"session_id":"sess-7"}
+### no-session-id exit=0
+{"type":"system","subtype":"init","session_id":"sess-7","permission_mode":"bypassPermissions"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"chunk one"}]},"session_id":"sess-7"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"chunk two"}]},"session_id":"sess-7"}
+{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"","usage":{"input_tokens":10,"cache_read_input_tokens":200,"cache_creation_input_tokens":30,"output_tokens":5},"total_cost_usd":0.0123,"permission_denials":[],"stop_reason":"end_turn"}
+### mcp-init exit=0
+{"type":"system","subtype":"init","session_id":"sess-7","permission_mode":"bypassPermissions","mcp_servers":[{"name":"fixture-mcp","status":"connected"}],"tools":["Bash","mcp__fixture__read"]}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"chunk one"}]},"session_id":"sess-7"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"chunk two"}]},"session_id":"sess-7"}
+{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"","session_id":"sess-7","usage":{"input_tokens":10,"cache_read_input_tokens":200,"cache_creation_input_tokens":30,"output_tokens":5},"total_cost_usd":0.0123,"permission_denials":[],"stop_reason":"end_turn"}
+### bad-json exit=0
+{this is not json
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"chunk one"}]},"session_id":"sess-7"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"chunk two"}]},"session_id":"sess-7"}
+{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"","session_id":"sess-7","usage":{"input_tokens":10,"cache_read_input_tokens":200,"cache_creation_input_tokens":30,"output_tokens":5},"total_cost_usd":0.0123,"permission_denials":[],"stop_reason":"end_turn"}
+### file .fake-claude-argv.jsonl
+["-p","--output-format","stream-json","--verbose","--session-id","sess-1","--model","m-1"]
+["-p","--output-format","stream-json","--verbose","--resume","sess-1"]
+["-p","--output-format","stream-json","--verbose","--resume","sess-none"]
+["-p","--output-format","stream-json","--verbose"]
+["-p","--output-format","stream-json","--verbose","--session-id","sess-2"]
+["-p","--output-format","stream-json","--verbose","--session-id","sess-3","--settings","{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"cat >/dev/null; exit 2\"}]}]}}"]
+["-p","--output-format","stream-json","--verbose","--session-id","sess-3"]
+["-p","--output-format","stream-json","--verbose","--session-id","sess-4","--settings","{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"cat >/dev/null; printf '{\\\"hookSpecificOutput\\\":{\\\"permissionDecision\\\":\\\"deny\\\",\\\"permissionDecisionReason\\\":\\\"no push\\\"}}'\"}]}]}}"]
+["-p","--output-format","stream-json","--verbose","--session-id","sess-4","--settings","{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"cat >/dev/null; exit 2\"}]}]}}"]
+["-p","--output-format","stream-json","--verbose","--session-id","sess-4","--settings","{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"cat >/dev/null; exit 2\"}]}]}}"]
+["-p","--output-format","stream-json","--verbose","--session-id","sess-5"]
+["-p","--output-format","stream-json","--verbose","--session-id","sess-5"]
+["-p","--output-format","stream-json","--verbose","--session-id","sess-5"]
+["-p","--output-format","stream-json","--verbose","--session-id","sess-5"]
+["-p","--output-format","stream-json","--verbose","--session-id","sess-5"]
+["-p","--output-format","stream-json","--verbose","--session-id","sess-5"]
+["-p","--output-format","stream-json","--verbose","--session-id","sess-6"]
+["-p","--output-format","stream-json","--verbose","--session-id","sess-6"]
+["-p","--output-format","stream-json","--verbose","--session-id","sess-7","--mutate=no-stop-reason"]
+["-p","--output-format","stream-json","--verbose","--session-id","sess-7","--mutate=no-result"]
+["-p","--output-format","stream-json","--verbose","--session-id","sess-7","--mutate=no-session-id"]
+["-p","--output-format","stream-json","--verbose","--session-id","sess-7","--mutate=mcp-init"]
+["-p","--output-format","stream-json","--verbose","--session-id","sess-7","--mutate=bad-json"]
+### file projects/prompts.log
+hello
+SESSION_TAG
+SESSION_TAG
+SESSION_TAG
+RUN git push origin main
+RUN ls
+PUSH
+MISSING_TOOLNAME
+DENIED_BUT_RAN
+LIMITED
+LIMITED_TEXT
+IS_ERROR_STOP
+IS_ERROR_EMPTY
+UNTRACKED
+UNGATED
+FORK
+SLOW
+hello
+hello
+hello
+hello
+hello
+### file projects/proj/sess-1.jsonl
+{}
+### file projects/proj/sess-4.jsonl
+{}

@@ -1,0 +1,5 @@
+{"type":"system","subtype":"init","session_id":"9f1c2a00-1111-4222-8333-444455556666","permission_mode":"bypassPermissions","model":"claude-haiku","tools":["Bash","Read","Edit"]}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"I'll check the file."},{"type":"tool_use","id":"toolu_01Read","name":"Read","input":{"file_path":"/repo/a.ts"}}]},"session_id":"9f1c2a00-1111-4222-8333-444455556666"}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01Read","is_error":false,"content":"file contents"}]},"session_id":"9f1c2a00-1111-4222-8333-444455556666"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"done"}]},"session_id":"9f1c2a00-1111-4222-8333-444455556666"}
+{"type":"result","subtype":"success","is_error":false,"num_turns":2,"result":"done","session_id":"9f1c2a00-1111-4222-8333-444455556666","total_cost_usd":0.00421,"usage":{"input_tokens":3,"cache_read_input_tokens":12000,"cache_creation_input_tokens":420,"output_tokens":17,"server_tool_use":{"web_search_requests":0}},"permission_denials":[],"stop_reason":"end_turn"}

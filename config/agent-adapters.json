@@ -1,0 +1,24 @@
+[
+  {
+    "name": "codex",
+    "transport": "cli-resume",
+    "dialect": "codex",
+    "command": "codex",
+    "args": [],
+    "model_flag": "-m",
+    "default_model": "gpt-6-luna",
+    "usage_limit_patterns": ["usage limit", "rate limit", "quota", "credits depleted"],
+    "capabilities": []
+  },
+  {
+    "name": "claude",
+    "transport": "cli-resume",
+    "dialect": "claude",
+    "command": "claude",
+    "args": [],
+    "model_flag": "--model",
+    "tools": ["Bash", "Read", "Edit", "Write", "Glob", "Grep", "WebFetch", "WebSearch"],
+    "usage_limit_patterns": ["usage limit", "rate limit", "quota"],
+    "capabilities": ["web", "ssh"]
+  }
+]

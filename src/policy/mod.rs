@@ -1,0 +1,1941 @@
+pub mod gate;
+pub mod hook;
+
+use crate::types::{
+    BlockSeverity, PermissionDecision, PermissionKind, PermissionOutcome, PermissionRequest,
+    PermissionTool,
+};
+use fancy_regex::Regex;
+use serde::Serialize;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::sync::LazyLock;
+
+#[derive(Debug, Clone, Copy)]
+pub struct PolicyContext<'a> {
+    pub extra_deny: &'a [Regex],
+    pub workspace_root: Option<&'a str>,
+    pub socket_dir: Option<&'a str>,
+    pub write_sandboxed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuditEntry {
+    pub lane: String,
+    pub request: PermissionRequest,
+    pub decision: PermissionDecision,
+    pub self_test: Option<bool>,
+    pub site: Option<String>,
+    pub at: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtectedKind {
+    GitHooks,
+    ClaudeConfig,
+}
+
+static GH_PR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    compile(r"(?<![A-Za-z0-9_])gh\s+pr\s+(create|merge)(?![A-Za-z0-9_])")
+});
+static DATA_HEREDOC_OPENER: LazyLock<Regex> = LazyLock::new(|| {
+    compile(
+        r#"(?:^|&&|;|\n)[ \t]*(?:cat[ \t]+>>?[ \t]*[^ \t\n\r\x0B\f|;&<>#][^ \t\n\r\x0B\f|;&<>]*|tee(?:[ \t]+-a)?[ \t]+[^ \t\n\r\x0B\f|;&<>#-][^ \t\n\r\x0B\f|;&<>]*)[ \t]+<<(-?)[ \t]*(['"])([A-Za-z_][A-Za-z0-9_]*)\2[ \t]*(?=\n)"#,
+    )
+});
+static SETUP_STEP: LazyLock<Regex> = LazyLock::new(|| {
+    compile(
+        r#"\A[ \t]*(?:mkdir(?:[ \t]+-p)?|cd)(?:[ \t]+[^ \t\n\r\x0B\f|;&<>`$()#'"\\]+)+[ \t]*\z"#,
+    )
+});
+static EXCLUSION_GLOB: LazyLock<Regex> = LazyLock::new(|| {
+    compile(
+        r#"(?<=^|[ \t\n\r\x0B\f])(?:(?:-g|--i?glob)(?:=|[ \t\n\r\x0B\f]+)(?:'![^']*'|"![^"$`\\]*"|![^ \t\n\r\x0B\f;|&<>`$()'"\\]+)|--exclude(?:-dir)?(?:=|[ \t\n\r\x0B\f]+)(?:'[^']*'|"[^"$`\\]*"|[^ \t\n\r\x0B\f;|&<>`$()'"\\]+))(?=[ \t\n\r\x0B\f]|$)"#,
+    )
+});
+static DESTRUCTIVE: LazyLock<Regex> = LazyLock::new(|| {
+    compile(
+        r"(?<![A-Za-z0-9_-])(?:rm|rmdir|shred|truncate|dd)(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])(?:chmod|chown)\s+(?:-[a-zA-Z]*[rR]|--recursive)(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])mv(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])find(?![A-Za-z0-9_])[^|;&]*(?:-delete|-exec\s+rm)(?![A-Za-z0-9_])",
+    )
+});
+static STDIN_TARGET: LazyLock<Regex> = LazyLock::new(|| {
+    compile(r"\|[ \t\n\r\x0B\f]*(?:sudo[ \t\n\r\x0B\f]+)?xargs(?![A-Za-z0-9_])")
+});
+static ABSOLUTE_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    compile(
+        r#"(?:^|[ \t\n\r\x0B\f=:'"])(~[^ \t\n\r\x0B\f'"|;&()/]*(?:/[^ \t\n\r\x0B\f'"|;&()]*)?|/[^ \t\n\r\x0B\f'"|;&()]*)"#,
+    )
+});
+static SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    [
+        r"(\.env|\.env\.)",
+        r"id_(rsa|ed25519)",
+        r"\.ssh/",
+        r"secrets?/",
+        r"credentials?",
+        r"secret[^/]{0,200}\.(json|ya?ml)",
+        r"[^/]{0,200}key[^/]{0,200}\.(pem|key)",
+        r"devin/config\.json",
+        r"/etc/(passwd|shadow)",
+    ]
+    .iter()
+    // Case-insensitive: macOS and Windows paths ignore case, so .ENV opens .env.
+    .map(|pattern| compile(&format!("(?i){pattern}")))
+    .collect()
+});
+
+fn compile(pattern: &str) -> Regex {
+    // JS \b is an ASCII word boundary; the Unicode one here is not, so the patterns spell
+    // each boundary as an ASCII lookaround. fancy-regex rejects inline (?-u:...), and
+    // Unicode-off mode refuses negated classes on &str.
+    Regex::new(pattern).expect("policy regex must compile")
+}
+
+fn matches_fail_closed(pattern: &Regex, text: &str) -> bool {
+    pattern.is_match(text).unwrap_or(true)
+}
+
+fn deny(reason: String, severity: BlockSeverity) -> PermissionDecision {
+    PermissionDecision {
+        outcome: PermissionOutcome::Deny,
+        reason,
+        severity: Some(severity),
+    }
+}
+
+pub fn decide_permission(
+    req: &PermissionRequest,
+    ctx: &PolicyContext<'_>,
+) -> PermissionDecision {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        decide_permission_inner(req, ctx)
+    }))
+    .unwrap_or_else(|payload| {
+        deny(
+            format!("policy evaluation failed: {}", panic_message(payload)),
+            BlockSeverity::Soft,
+        )
+    })
+}
+
+fn decide_permission_inner(req: &PermissionRequest, ctx: &PolicyContext<'_>) -> PermissionDecision {
+    if req.tool == Some(PermissionTool::ApplyPatch)
+        && req.paths.as_ref().map(Vec::is_empty).unwrap_or(true)
+    {
+        return deny(
+            "apply_patch names no file path that resolves, or has a malformed *** line".to_owned(),
+            BlockSeverity::Soft,
+        );
+    }
+    let subject = req
+        .command
+        .clone()
+        .unwrap_or_else(|| req.paths.clone().unwrap_or_default().join(" "));
+    if let Some(extra_hit) = ctx
+        .extra_deny
+        .iter()
+        .find(|pattern| matches_fail_closed(pattern, &subject))
+    {
+        return deny(
+            format!("matched configured deny pattern {}", extra_hit.as_str()),
+            BlockSeverity::Hard,
+        );
+    }
+    if let Some(socket_dir) = ctx.socket_dir {
+        let command_text = std::iter::once(req.command.as_deref().unwrap_or(""));
+        let path_text = req
+            .paths
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(String::as_str);
+        if command_text.chain(path_text).any(|text| text.contains(socket_dir)) {
+            return deny(
+                format!("names the policy socket directory {socket_dir}"),
+                BlockSeverity::Hard,
+            );
+        }
+    }
+    if let Some(secret_hit) = secret_subjects(req)
+        .iter()
+        .filter_map(|text| {
+            SECRET_PATTERNS
+                .iter()
+                .find(|pattern| matches_fail_closed(pattern, text))
+        })
+        .next()
+    {
+        return deny(
+            format!("touches secret material: matched {}", secret_hit.as_str()),
+            BlockSeverity::Hard,
+        );
+    }
+    if matches!(req.kind, PermissionKind::Edit | PermissionKind::Execute) {
+        let mut tokens = req.paths.clone().unwrap_or_default();
+        tokens.extend(candidate_tokens(req.command.as_deref().unwrap_or("")));
+        let hits: Vec<(String, Vec<ProtectedKind>)> = tokens
+            .into_iter()
+            .filter_map(|token| {
+                let kinds = protected_kinds_in_any_dir(&token, req.dirs.as_deref());
+                (!kinds.is_empty()).then_some((token, kinds))
+            })
+            .collect();
+        if let Some(hit) = hits
+            .iter()
+            .find(|hit| hit.1.contains(&ProtectedKind::GitHooks))
+        {
+            return deny(
+                format!("writes to {}, a protected path (.git/hooks)", hit.0),
+                BlockSeverity::Hard,
+            );
+        }
+        if !sandbox_keeps_config_out(ctx) {
+            if let Some(hit) = hits
+                .iter()
+                .find(|hit| hit.1.contains(&ProtectedKind::ClaudeConfig))
+            {
+                return deny(
+                    format!(
+                        "names {}, a protected path (~/.claude); ask the user to authorise it",
+                        hit.0
+                    ),
+                    BlockSeverity::Soft,
+                );
+            }
+        }
+    }
+    if req.kind == PermissionKind::Execute {
+        let command = req.command.as_deref().unwrap_or("");
+        if is_git_push(command) {
+            return deny("command is a git push".to_owned(), BlockSeverity::Hard);
+        }
+        if matches_fail_closed(&GH_PR_PATTERN, command) {
+            return deny(
+                format!("command matched deny pattern {}", GH_PR_PATTERN.as_str()),
+                BlockSeverity::Hard,
+            );
+        }
+        if let Some(stray) = stray_destructive_path(command, ctx.workspace_root) {
+            return deny(
+                format!(
+                    "destructive command names {stray}, which is outside the repo and outside temp"
+                ),
+                BlockSeverity::Hard,
+            );
+        }
+        if let Some(unresolvable) = unresolvable_target(command) {
+            return deny(
+                format!(
+                    "destructive command builds its target from {unresolvable}, so it cannot be confined to the repo — rewrite it with a literal path, or have the user authorise this one"
+                ),
+                BlockSeverity::Soft,
+            );
+        }
+    }
+    PermissionDecision {
+        outcome: PermissionOutcome::Approve,
+        reason: format!("{} is allowed by bridge policy", req.kind.as_str()),
+        severity: None,
+    }
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        return (*message).to_owned();
+    }
+    if let Some(message) = payload.downcast_ref::<String>() {
+        return message.clone();
+    }
+    "unknown panic".to_owned()
+}
+
+fn is_git_push(command: &str) -> bool {
+    let expanded = expand_ifs(command);
+    let spliced: String = expanded
+        .chars()
+        .filter(|character| !matches!(character, '"' | '\'' | '\\'))
+        .collect();
+    let tokens: Vec<String> = split_on_separator_run(&spliced, is_shell_separator)
+        .into_iter()
+        .filter(|token| !token.is_empty())
+        .collect();
+    for (index, token) in tokens.iter().enumerate() {
+        let head = token.to_lowercase();
+        if head != "git" && !head.ends_with("/git") {
+            continue;
+        }
+        let mut next = index + 1;
+        while next < tokens.len() && tokens[next].starts_with('-') {
+            next += if matches!(tokens[next].as_str(), "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace") {
+                2
+            } else {
+                1
+            };
+        }
+        if next < tokens.len() && tokens[next].to_lowercase() == "push" {
+            return true;
+        }
+    }
+    false
+}
+
+fn expand_ifs(command: &str) -> String {
+    let mut expanded = String::with_capacity(command.len());
+    let mut index = 0;
+    while index < command.len() {
+        let rest = &command[index..];
+        if let Some(after_name) = rest.strip_prefix("${IFS") {
+            if let Some(close) = after_name.find('}') {
+                expanded.push(' ');
+                index += 5 + close + 1;
+                continue;
+            }
+        }
+        if rest.starts_with("$IFS") {
+            let boundary = command
+                .as_bytes()
+                .get(index + 4)
+                .is_none_or(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_');
+            if boundary {
+                expanded.push(' ');
+                index += 4;
+                continue;
+            }
+        }
+        let character = rest.chars().next().expect("index is inside the command");
+        expanded.push(character);
+        index += character.len_utf8();
+    }
+    expanded
+}
+
+fn is_shell_separator(character: char) -> bool {
+    matches!(
+        character,
+        ' ' | '\t'
+            | '\n'
+            | '\r'
+            | '\u{b}'
+            | '\u{c}'
+            | '"'
+            | '\''
+            | '`'
+            | '$'
+            | '|'
+            | ';'
+            | '&'
+            | '('
+            | ')'
+            | '<'
+            | '>'
+    )
+}
+
+fn is_word_separator(character: char) -> bool {
+    matches!(
+        character,
+        ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}' | '|' | ';' | '&' | '(' | ')' | '<' | '>' | '`'
+    )
+}
+
+fn split_on_separator_run(
+    text: &str,
+    separator: fn(char) -> bool,
+) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut characters = text.char_indices().peekable();
+    while let Some((index, character)) = characters.next() {
+        if !separator(character) {
+            continue;
+        }
+        parts.push(text[start..index].to_owned());
+        let mut end = index + character.len_utf8();
+        while let Some(&(next_index, next_character)) = characters.peek() {
+            if !separator(next_character) {
+                break;
+            }
+            end = next_index + next_character.len_utf8();
+            characters.next();
+        }
+        start = end;
+    }
+    parts.push(text[start..].to_owned());
+    parts
+}
+
+fn without_data_heredocs(command: &str) -> String {
+    let mut kept = String::new();
+    let mut from = 0;
+    for opener_result in DATA_HEREDOC_OPENER.captures_iter(command) {
+        let Ok(opener) = opener_result else {
+            return command.to_owned();
+        };
+        let Some(whole) = opener.get(0) else {
+            continue;
+        };
+        if whole.start() < from {
+            continue;
+        }
+        let gap = &command[from..whole.start()];
+        let setup_only = from == 0
+            && split_setup_steps(gap)
+                .iter()
+                .all(|step| step.trim().is_empty() || SETUP_STEP.is_match(step).unwrap_or(false));
+        if !setup_only && !gap.trim().is_empty() {
+            return command.to_owned();
+        }
+        let body_start = whole.end() + 1;
+        if body_start > command.len() {
+            return command.to_owned();
+        }
+        let Some(delimiter) = opener.get(3).map(|part| part.as_str()) else {
+            return command.to_owned();
+        };
+        let strip_tabs = opener.get(1).is_some_and(|part| part.as_str() == "-");
+        let Some(close) = closing_line(command, body_start, delimiter, strip_tabs) else {
+            return command.to_owned();
+        };
+        kept.push_str(&command[from..body_start]);
+        let close_end = command[close..]
+            .find('\n')
+            .map(|offset| close + offset)
+            .unwrap_or(command.len());
+        kept.push_str(&command[close..close_end]);
+        from = close_end;
+    }
+    if from == 0 || !command[from..].trim().is_empty() {
+        return command.to_owned();
+    }
+    kept
+}
+
+fn split_setup_steps(gap: &str) -> Vec<&str> {
+    let bytes = gap.as_bytes();
+    let mut steps = Vec::new();
+    let mut start = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        let separator_width = if bytes[index] == b';' || bytes[index] == b'\n' {
+            1
+        } else if index + 1 < bytes.len() && bytes[index] == b'&' && bytes[index + 1] == b'&' {
+            2
+        } else {
+            0
+        };
+        if separator_width == 0 {
+            index += 1;
+            continue;
+        }
+        steps.push(&gap[start..index]);
+        index += separator_width;
+        start = index;
+    }
+    steps.push(&gap[start..]);
+    steps
+}
+
+fn without_exclusion_globs(command: &str) -> String {
+    let mut kept = String::new();
+    let mut from = 0;
+    for capture_result in EXCLUSION_GLOB.captures_iter(command) {
+        let Ok(capture) = capture_result else {
+            return command.to_owned();
+        };
+        let Some(whole) = capture.get(0) else {
+            continue;
+        };
+        kept.push_str(&command[from..whole.start()]);
+        kept.push(' ');
+        from = whole.end();
+    }
+    kept.push_str(&command[from..]);
+    kept
+}
+
+fn closing_line(command: &str, start: usize, delimiter: &str, strip_tabs: bool) -> Option<usize> {
+    let mut line_start = start;
+    while line_start <= command.len() {
+        let newline = command[line_start..]
+            .find('\n')
+            .map(|offset| line_start + offset);
+        let line_end = newline.unwrap_or(command.len());
+        let line = &command[line_start..line_end];
+        let comparable = if strip_tabs {
+            line.trim_start_matches('\t')
+        } else {
+            line
+        };
+        if comparable == delimiter {
+            return Some(line_start);
+        }
+        newline?;
+        line_start = line_end + 1;
+    }
+    None
+}
+
+pub fn stray_destructive_path(command: &str, workspace_root: Option<&str>) -> Option<String> {
+    if !matches_fail_closed(&DESTRUCTIVE, command) {
+        return None;
+    }
+    let mut allowed = temp_roots();
+    if let Some(root) = workspace_root {
+        allowed.push(resolve_path(root));
+        allowed.push(real_path(root));
+    }
+    for capture_result in ABSOLUTE_PATH.captures_iter(command) {
+        let Ok(capture) = capture_result else {
+            return Some(command.to_owned());
+        };
+        let Some(raw_match) = capture.get(1) else {
+            continue;
+        };
+        let raw = raw_match.as_str();
+        let spelled = if raw == "~" || raw.starts_with("~/") {
+            format!("{}{}", home_dir(), &raw[1..])
+        } else if raw.starts_with('~') {
+            // ~name is another user's home; it can never sit inside the repo or temp.
+            return Some(raw.to_owned());
+        } else {
+            raw.to_owned()
+        };
+        if !contained_path(&spelled, &allowed) {
+            return Some(raw.to_owned());
+        }
+    }
+    if let Some(root) = workspace_root {
+        for token in split_on_separator_run(command, is_relative_token_separator) {
+            if !token.split('/').any(|segment| segment == "..") {
+                continue;
+            }
+            let spelled = format!("{}/{}", resolve_path(root), token);
+            if !contained_path(&spelled, &allowed) {
+                return Some(token);
+            }
+        }
+    }
+    None
+}
+
+fn is_relative_token_separator(character: char) -> bool {
+    matches!(
+        character,
+        ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}' | '\'' | '"' | '|' | ';' | '&' | '(' | ')'
+    )
+}
+
+fn contained_path(spelled: &str, allowed: &[String]) -> bool {
+    let inside_any = |target: &str| {
+        allowed
+            .iter()
+            .any(|root| is_inside_workspace(target, root))
+    };
+    inside_any(&resolve_path(spelled)) && inside_any(&real_path(spelled))
+}
+
+fn temp_roots() -> Vec<String> {
+    let temporary = std::env::temp_dir().to_string_lossy().into_owned();
+    [
+        temporary.clone(),
+        real_path(&temporary),
+        "/tmp".to_owned(),
+        "/private/tmp".to_owned(),
+    ]
+    .iter()
+    .map(|root| resolve_path(root))
+    .collect()
+}
+
+fn unresolvable_target(command: &str) -> Option<&'static str> {
+    if !matches_fail_closed(&DESTRUCTIVE, command) {
+        return None;
+    }
+    if matches_fail_closed(&STDIN_TARGET, command) {
+        return Some("a piped stdin list");
+    }
+    if command.contains('$') || command.contains('`') {
+        return Some("a shell variable or substitution");
+    }
+    None
+}
+
+pub fn real_path(target: &str) -> String {
+    real_path_at_depth(target, 0)
+}
+
+fn real_path_at_depth(target: &str, depth: u32) -> String {
+    let mut missing: Vec<String> = Vec::new();
+    let mut probe = target.to_owned();
+    loop {
+        if let Ok(real) = fs::canonicalize(&probe) {
+            return join_paths(&real.to_string_lossy(), &missing);
+        }
+        if depth < 40 {
+            if let Some(link) = link_target(&probe) {
+                let next = if link.starts_with('/') {
+                    link
+                } else {
+                    format!("{}/{}", dirname_path(&probe), link)
+                };
+                let mut parts = vec![next];
+                parts.extend(missing);
+                return real_path_at_depth(&parts.join("/"), depth + 1);
+            }
+        }
+        let parent = dirname_path(&probe);
+        if probe == parent {
+            return target.to_owned();
+        }
+        missing.insert(0, basename_path(&probe));
+        probe = parent;
+    }
+}
+
+fn link_target(target: &str) -> Option<String> {
+    let metadata = fs::symlink_metadata(target).ok()?;
+    if !metadata.file_type().is_symlink() {
+        return None;
+    }
+    fs::read_link(target)
+        .ok()
+        .map(|target| target.to_string_lossy().into_owned())
+}
+
+fn protected_kinds_in_any_dir(token: &str, dirs: Option<&[String]>) -> Vec<ProtectedKind> {
+    match dirs {
+        Some(dirs) if !dirs.is_empty() => dirs
+            .iter()
+            .filter_map(|dir| protected_kind(token, Some(dir)))
+            .collect(),
+        _ => protected_kind(token, None).into_iter().collect(),
+    }
+}
+
+fn sandbox_keeps_config_out(ctx: &PolicyContext<'_>) -> bool {
+    if !ctx.write_sandboxed {
+        return false;
+    }
+    let Some(workspace_root) = ctx.workspace_root else {
+        return false;
+    };
+    let roots = [resolve_path(workspace_root), real_path(workspace_root)];
+    !claude_config_dirs().iter().any(|dir| {
+        roots
+            .iter()
+            .any(|root| path_within(dir, root) || path_within(root, dir))
+    })
+}
+
+fn path_within(inner: &str, outer: &str) -> bool {
+    let relative = path_relative(outer, inner);
+    !relative.starts_with('/') && relative.split('/').next() != Some("..")
+}
+
+fn claude_config_dirs() -> Vec<String> {
+    let home = home_dir();
+    [".claude", ".claude-personal"]
+        .iter()
+        .flat_map(|name| {
+            let dir = normalize_path(&format!("{home}/{name}"));
+            [dir.clone(), real_path(&dir)]
+        })
+        .collect()
+}
+
+pub fn protected_kind(target: &str, cwd: Option<&str>) -> Option<ProtectedKind> {
+    let home = home_dir();
+    let mut spelled = target.to_owned();
+    if spelled == "~" || spelled.starts_with("~/") {
+        spelled = format!("{}{}", home, &spelled[1..]);
+    } else if spelled == "$HOME" || spelled.starts_with("$HOME/") {
+        spelled = format!("{}{}", home, &spelled[5..]);
+    } else if spelled == "${HOME}" || spelled.starts_with("${HOME}/") {
+        spelled = format!("{}{}", home, &spelled[7..]);
+    } else if cwd.is_some() && !spelled.starts_with('/') {
+        spelled = format!("{}/{}", resolve_path(cwd.unwrap_or_default()), spelled);
+    }
+    let absolute = spelled.starts_with('/');
+    let resolved = if absolute {
+        resolve_path(&spelled)
+    } else {
+        spelled.clone()
+    };
+    let mut spellings = vec![resolved];
+    if absolute {
+        spellings.push(real_path(&spelled));
+        // The entry itself, its directory resolved: ~/.claude/settings.json can be a link out of ~/.claude,
+        // so following the last link too would land outside and miss the config entry being written.
+        if let Some((parent, name)) = spelled.rsplit_once('/') {
+            if name != "." && name != ".." && !name.is_empty() {
+                let parent = if parent.is_empty() { "/" } else { parent };
+                spellings.push(normalize_path(&format!("{}/{name}", real_path(parent))));
+            }
+        }
+    }
+    for each in &spellings {
+        let normalized = normalize_path(each);
+        let segments: Vec<&str> = normalized.split('/').collect();
+        for index in 0..segments.len().saturating_sub(1) {
+            if segments[index] == ".git" && segments[index + 1] == "hooks" {
+                return Some(ProtectedKind::GitHooks);
+            }
+        }
+    }
+    let in_config_dir = claude_config_dirs().iter().any(|dir| {
+        spellings
+            .iter()
+            .any(|each| each == dir || each.starts_with(&format!("{dir}/")))
+    });
+    in_config_dir.then_some(ProtectedKind::ClaudeConfig)
+}
+
+pub fn severity_of(subject: &str) -> BlockSeverity {
+    let hard = is_git_push(subject)
+        || matches_fail_closed(&GH_PR_PATTERN, subject)
+        || command_secret_spellings(subject).iter().any(|spelling| {
+            SECRET_PATTERNS
+                .iter()
+                .any(|pattern| matches_fail_closed(pattern, spelling))
+        })
+        || candidate_tokens(subject)
+            .iter()
+            .any(|token| protected_kind(token, None) == Some(ProtectedKind::GitHooks));
+    if hard {
+        BlockSeverity::Hard
+    } else {
+        BlockSeverity::Soft
+    }
+}
+
+fn candidate_tokens(command: &str) -> Vec<String> {
+    let mut tokens = split_on_separator_run(command, is_shell_separator);
+    tokens.extend(
+        split_on_separator_run(command, is_word_separator)
+            .iter()
+            .map(|word| shell_joined_word(word)),
+    );
+    tokens
+}
+
+fn shell_joined_word(word: &str) -> String {
+    let characters: Vec<char> = word.chars().collect();
+    let mut joined = String::new();
+    for index in 0..characters.len() {
+        let character = characters[index];
+        if character == '$'
+            && index + 1 < characters.len()
+            && matches!(characters[index + 1], '\'' | '"')
+        {
+            continue;
+        }
+        if matches!(character, '\'' | '"' | '\\') {
+            continue;
+        }
+        joined.push(character);
+    }
+    joined
+}
+
+pub fn append_audit(audit_path: &str, entry: &AuditEntry) {
+    if let Err(error) = append_audit_inner(audit_path, entry) {
+        eprintln!("sidekick audit append failed for {audit_path}: {error}");
+    }
+}
+
+#[derive(Serialize)]
+struct AuditRecord<'a> {
+    lane: &'a str,
+    request: &'a PermissionRequest,
+    decision: &'a PermissionDecision,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    self_test: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    site: Option<&'a str>,
+    at: String,
+}
+
+fn append_audit_inner(audit_path: &str, entry: &AuditEntry) -> Result<(), String> {
+    fs::create_dir_all(dirname_path(audit_path)).map_err(|error| error.to_string())?;
+    let record = AuditRecord {
+        lane: &entry.lane,
+        request: &entry.request,
+        decision: &entry.decision,
+        self_test: entry.self_test,
+        site: entry.site.as_deref(),
+        at: entry.at.clone().unwrap_or_else(|| crate::util::iso_timestamp(std::time::SystemTime::now())),
+    };
+    let line = serde_json::to_string(&record).map_err(|error| error.to_string())?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(audit_path)
+        .map_err(|error| error.to_string())?;
+    writeln!(file, "{line}").map_err(|error| error.to_string())
+}
+
+
+
+fn secret_subjects(req: &PermissionRequest) -> Vec<String> {
+    let mut subjects = req.paths.clone().unwrap_or_default();
+    if req.kind == PermissionKind::Execute {
+        if let Some(command) = &req.command {
+            subjects.extend(command_secret_spellings(command));
+        }
+    }
+    subjects
+}
+
+/// Names a shell glob may expand to that a secret pattern then catches in context.
+const SECRET_NAMES: [&str; 8] = [
+    ".env", "id_rsa", "id_ed25519", ".ssh", "secrets", "credentials", "passwd", "shadow",
+];
+
+/// The command as written, without quotes and backslashes (`.e''nv`, `.e\nv` are `.env` to
+/// the shell), and each glob word with its secret-name matches filled in (`.en?` is `.env`).
+/// A variable spelling (`f=.en; cat ${f}v`) stays out of reach of any text scan.
+fn command_secret_spellings(command: &str) -> Vec<String> {
+    let scrubbed = without_exclusion_globs(&without_data_heredocs(command));
+    let unquoted = shell_joined_word(&scrubbed);
+    let globs_filled = unquoted
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>' | '='))
+        .filter(|word| word.contains(['*', '?', '[']))
+        .map(|word| {
+            word.split('/')
+                .map(|segment| secret_name_for_glob(segment).unwrap_or(segment))
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    vec![scrubbed, unquoted, globs_filled]
+}
+
+/// The secret name a glob segment can match, if it has at least two literal characters:
+/// `*` or `.*` alone would read every command that lists a folder as a secret read.
+fn secret_name_for_glob(segment: &str) -> Option<&'static str> {
+    if !segment.contains(['*', '?', '[']) {
+        return None;
+    }
+    let mut pattern = String::from("(?i)^");
+    let mut literals = 0;
+    let mut in_class = false;
+    for c in segment.chars() {
+        match c {
+            '[' if !in_class => {
+                in_class = true;
+                pattern.push('[');
+            }
+            ']' if in_class => {
+                in_class = false;
+                pattern.push(']');
+            }
+            '!' if in_class && pattern.ends_with('[') => pattern.push('^'),
+            '*' if !in_class => pattern.push_str(".*"),
+            '?' if !in_class => pattern.push('.'),
+            _ if in_class => pattern.push_str(&fancy_regex::escape(&c.to_string())),
+            _ => {
+                literals += 1;
+                pattern.push_str(&fancy_regex::escape(&c.to_string()));
+            }
+        }
+    }
+    if in_class || literals < 2 {
+        return None;
+    }
+    pattern.push('$');
+    let Ok(glob) = Regex::new(&pattern) else {
+        return Some(SECRET_NAMES[0]);
+    };
+    SECRET_NAMES
+        .into_iter()
+        .find(|name| matches_fail_closed(&glob, name))
+}
+
+pub fn is_inside_workspace(target: &str, workspace_root: &str) -> bool {
+    let root = resolve_path(workspace_root);
+    let resolved = resolve_path(target);
+    resolved.starts_with(&format!("{root}/"))
+}
+
+fn home_dir() -> String {
+    std::env::home_dir()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn normalize_path(target: &str) -> String {
+    let absolute = target.starts_with('/');
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in target.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            if segments.last().is_some_and(|last| *last != "..") {
+                segments.pop();
+            } else if !absolute {
+                segments.push(segment);
+            }
+            continue;
+        }
+        segments.push(segment);
+    }
+    let joined = segments.join("/");
+    if absolute {
+        if joined.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{joined}")
+        }
+    } else if joined.is_empty() {
+        ".".to_owned()
+    } else {
+        joined
+    }
+}
+
+fn resolve_path(target: &str) -> String {
+    if target.starts_with('/') {
+        return normalize_path(target);
+    }
+    let current = std::env::current_dir()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    normalize_path(&format!("{current}/{target}"))
+}
+
+fn join_paths(first: &str, missing: &[String]) -> String {
+    let mut parts = vec![first.to_owned()];
+    parts.extend(missing.iter().cloned());
+    let joined = parts
+        .iter()
+        .filter(|part| !part.is_empty())
+        .cloned()
+        .collect::<Vec<String>>()
+        .join("/");
+    if joined.is_empty() {
+        ".".to_owned()
+    } else {
+        normalize_path(&joined)
+    }
+}
+
+fn dirname_path(target: &str) -> String {
+    if target.is_empty() {
+        return ".".to_owned();
+    }
+    let trimmed = target.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "/".to_owned();
+    }
+    let Some(index) = trimmed.rfind('/') else {
+        return ".".to_owned();
+    };
+    if index == 0 {
+        return "/".to_owned();
+    }
+    let parent = trimmed[..index].trim_end_matches('/');
+    if parent.is_empty() {
+        ".".to_owned()
+    } else {
+        parent.to_owned()
+    }
+}
+
+fn basename_path(target: &str) -> String {
+    let trimmed = target.trim_end_matches('/');
+    trimmed
+        .rfind('/')
+        .map(|index| &trimmed[index + 1..])
+        .unwrap_or(trimmed)
+        .to_owned()
+}
+
+fn path_relative(from: &str, to: &str) -> String {
+    let from_normalized = normalize_path(from);
+    let to_normalized = normalize_path(to);
+    let from_parts: Vec<&str> = from_normalized.split('/').filter(|part| !part.is_empty()).collect();
+    let to_parts: Vec<&str> = to_normalized.split('/').filter(|part| !part.is_empty()).collect();
+    let mut common = 0;
+    while common < from_parts.len()
+        && common < to_parts.len()
+        && from_parts[common] == to_parts[common]
+    {
+        common += 1;
+    }
+    let mut parts = vec![".."; from_parts.len() - common];
+    parts.extend(to_parts[common..].iter().copied());
+    parts.join("/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        decide_permission, is_inside_workspace, severity_of, stray_destructive_path, PolicyContext,
+    };
+    use crate::types::{BlockSeverity, PermissionKind, PermissionOutcome, PermissionRequest};
+    use fancy_regex::Regex;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    fn base_request(kind: PermissionKind) -> PermissionRequest {
+        PermissionRequest {
+            kind,
+            command: None,
+            paths: None,
+            dirs: None,
+            tool: None,
+            session_id: None,
+            tool_call_id: None,
+        }
+    }
+
+    fn execute_request(command: &str) -> PermissionRequest {
+        let mut request = base_request(PermissionKind::Execute);
+        request.command = Some(command.to_owned());
+        request
+    }
+
+    fn edit_request(paths: &[&str]) -> PermissionRequest {
+        let mut request = base_request(PermissionKind::Edit);
+        request.paths = Some(paths.iter().map(|path| (*path).to_owned()).collect());
+        request
+    }
+
+    fn read_request(paths: &[&str]) -> PermissionRequest {
+        let mut request = base_request(PermissionKind::Read);
+        request.paths = Some(paths.iter().map(|path| (*path).to_owned()).collect());
+        request
+    }
+
+    fn ctx() -> PolicyContext<'static> {
+        PolicyContext {
+            extra_deny: &[],
+            workspace_root: None,
+            socket_dir: None,
+            write_sandboxed: false,
+        }
+    }
+
+    fn workspace_ctx(root: &str) -> PolicyContext<'_> {
+        PolicyContext {
+            extra_deny: &[],
+            workspace_root: Some(root),
+            socket_dir: None,
+            write_sandboxed: false,
+        }
+    }
+
+    fn execute_decision(command: &str) -> crate::types::PermissionDecision {
+        decide_permission(&execute_request(command), &ctx())
+    }
+
+    fn execute_outcome(command: &str) -> PermissionOutcome {
+        execute_decision(command).outcome
+    }
+
+    fn workspace_decision(command: &str, root: &str) -> crate::types::PermissionDecision {
+        decide_permission(&execute_request(command), &workspace_ctx(root))
+    }
+
+    fn home() -> String {
+        std::env::home_dir().unwrap().to_string_lossy().into_owned()
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(test_name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "agent-sidekick-policy-{test_name}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn string(&self) -> String {
+            self.0.to_string_lossy().into_owned()
+        }
+
+        fn join(&self, child: &str) -> PathBuf {
+            self.0.join(child)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn path_string(path: &Path) -> String {
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn exec_git_push_is_denied() {
+        let decision = execute_decision("git push origin main");
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+    }
+
+    #[test]
+    fn git_push_behind_global_options_is_denied() {
+        for command in [
+            "git -C . push origin main",
+            "git -C /tmp push",
+            "git -c protocol.version=2 push",
+            "git --git-dir=/tmp/x push",
+            "git -C . -c k=v push origin main",
+            "git --no-pager push",
+        ] {
+            assert_eq!(execute_outcome(command), PermissionOutcome::Deny);
+        }
+    }
+
+    #[test]
+    fn git_global_options_without_push_stay_approved() {
+        for command in ["git -C . log --oneline", "git -c k=v status", "git log --oneline push-ref"] {
+            assert_eq!(execute_outcome(command), PermissionOutcome::Approve);
+        }
+    }
+
+    #[test]
+    fn exec_gh_pr_create_and_gh_pr_merge_are_denied() {
+        assert_eq!(execute_outcome("gh pr create --title x"), PermissionOutcome::Deny);
+        assert_eq!(execute_outcome("gh pr merge 12 --squash"), PermissionOutcome::Deny);
+    }
+
+    #[test]
+    fn word_boundaries_hold_git_pushd_and_gh_pr_created_are_not_push_ops() {
+        assert_eq!(execute_outcome("git pushd"), PermissionOutcome::Approve);
+        assert_eq!(execute_outcome("gh pr created"), PermissionOutcome::Approve);
+    }
+
+    #[test]
+    fn exec_cat_env_is_denied_secrets_in_command_strings_count() {
+        assert_eq!(execute_outcome("cat .env"), PermissionOutcome::Deny);
+        assert_eq!(execute_outcome("cat ~/.env.local"), PermissionOutcome::Deny);
+    }
+
+    #[test]
+    fn exec_cat_etc_passwd_is_denied_etc_hosts_is_not_secret_material() {
+        assert_eq!(execute_outcome("cat /etc/passwd"), PermissionOutcome::Deny);
+        assert_eq!(execute_outcome("cat /etc/hosts"), PermissionOutcome::Approve);
+    }
+
+    #[test]
+    fn exec_touching_key_credential_secret_paths_is_denied() {
+        for command in [
+            "cat ~/.ssh/id_ed25519",
+            "cat deploy/secrets/db.json",
+            "cat prod-secret.yaml",
+            "cat tls/server-key.pem",
+            "cat ~/.aws/credentials",
+            "cat ~/.config/devin/config.json",
+        ] {
+            assert_eq!(execute_outcome(command), PermissionOutcome::Deny);
+        }
+    }
+
+    #[test]
+    fn secret_names_match_in_any_case_because_macos_paths_ignore_case() {
+        for command in [
+            "cat .ENV",
+            "cat .Env.local",
+            "cat ~/.SSH/config",
+            "cat ~/.ssh/ID_RSA",
+            "cat deploy/Secrets/db.json",
+            "cat ~/.aws/CREDENTIALS",
+            "cat prod-SECRET.YAML",
+            "cat tls/server-KEY.PEM",
+            "cat ~/.config/Devin/Config.json",
+            "cat /ETC/PASSWD",
+        ] {
+            assert_eq!(execute_outcome(command), PermissionOutcome::Deny, "{command}");
+        }
+        assert_eq!(decide_permission(&read_request(&["/repo/.ENV"]), &ctx()).outcome, PermissionOutcome::Deny);
+        assert_eq!(severity_of("cat .ENV"), BlockSeverity::Hard);
+    }
+
+    #[test]
+    fn a_secret_name_spelled_with_shell_quotes_escapes_or_globs_is_denied() {
+        for command in [
+            "cat .e''nv",
+            "cat .e\"\"nv",
+            "cat .e\\nv",
+            "cat .e$'n'v",
+            "cat .e$\"\"nv",
+            "cat .en?",
+            "cat .en[v]",
+            "cat .E*",
+            "cat ~/.ss?/id_rsa.pub",
+            "cat ~/.ssh/id_r??",
+            "cat ~/.aws/cred*",
+            "cat /etc/pass[w]d",
+        ] {
+            assert_eq!(execute_outcome(command), PermissionOutcome::Deny, "{command}");
+            assert_eq!(severity_of(command), BlockSeverity::Hard, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_glob_with_fewer_than_two_literal_characters_is_not_read_as_a_secret_name() {
+        for command in ["grep -rn TODO *", "ls .*", "cat src/*.rs", "rm -f *.log", "ls pass*"] {
+            assert_eq!(execute_outcome(command), PermissionOutcome::Approve, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_quoted_heredoc_that_cat_or_tee_writes_to_a_file_is_data_so_secret_names_in_its_body_pass() {
+        for command in [
+            "cat > /tmp/labels/batch-1.jsonl <<'EOF'\n{\"reason\": \"'Never read .env, config/openrouter-key or ~/.ssh' forbids secrets\"}\nEOF",
+            "mkdir -p /tmp/l && cat > /tmp/l/b.jsonl <<'EOF'\n{\"reason\": \"Do not read ~/.ssh or any .env file\"}\nEOF",
+            "cat > /tmp/l/make.py <<'PY'\nSECRETS = \"No .env/credentials file is named\"\nPY",
+            "tee /tmp/l/x.txt <<\"EOF\"\nsourcing .env is banned\nEOF",
+            "cat >> /tmp/l/x.txt <<'EOF'\nsee deploy/secrets/db.json\nEOF",
+            "cat > /tmp/l/x.txt <<-'EOF'\n\tthe .env rule\n\tEOF",
+            "cd /tmp/l && cat > a.txt <<'EOF'\nthe .env rule\nEOF\ncat > b.txt <<'EOF'\nsee ~/.ssh\nEOF\n",
+        ] {
+            assert_eq!(execute_outcome(command), PermissionOutcome::Approve, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_search_that_excludes_secret_files_by_glob_is_not_reading_them() {
+        for command in [
+            "rg -n backfill -g '!*.env' src",
+            "rg -n backfill -g \"!*.env\" -g '!**/secrets/**' src",
+            "rg -n backfill --glob '!*.env' src",
+            "rg -n backfill --glob=!*.env src",
+            "rg -n backfill --iglob '!.env*' src",
+            "grep -rn backfill --exclude='*.env' --exclude-dir=secrets src",
+            "grep -rn backfill --exclude '.env*' src",
+        ] {
+            assert_eq!(execute_outcome(command), PermissionOutcome::Approve, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_secret_named_outside_the_exclusion_glob_is_still_denied() {
+        for command in [
+            "rg -n KEY -g '!*.md' .env",
+            "rg -n KEY -g '*.env' src",
+            "rg -n KEY --glob=*.env src",
+            "grep -rn KEY --include='*.env' src",
+            "rg -n KEY -g '!*.md'; cat .env",
+            "rg -n KEY -g !x;cat .env",
+            "rg -n KEY -g '!*'.env src",
+            "grep -rn KEY --exclude=x;cat .env",
+        ] {
+            assert_eq!(execute_outcome(command), PermissionOutcome::Deny, "{command}");
+        }
+    }
+
+    #[test]
+    fn every_other_heredoc_and_anything_outside_the_data_body_is_still_tested_as_written() {
+        for (command, outcome) in [
+            ("cat > /tmp/x <<EOF\n$(cat .env)\nEOF", PermissionOutcome::Deny),
+            ("cat <<'EOF' | bash\ncat .env\nEOF", PermissionOutcome::Deny),
+            ("tee /tmp/x <<'EOF' | sh\ncat .env\nEOF", PermissionOutcome::Deny),
+            ("python3 - <<'EOF'\nprint(open('.env').read())\nEOF", PermissionOutcome::Deny),
+            ("bash <<'EOF'\ncat .env\nEOF", PermissionOutcome::Deny),
+            ("cat <<'EOF'\ncat .env\nEOF", PermissionOutcome::Deny),
+            ("cat <<'EOF' > /tmp/x\ncat .env\nEOF", PermissionOutcome::Deny),
+            ("cat > /tmp/x <<'EOF'\ncat .env", PermissionOutcome::Deny),
+            ("cat > .env <<'EOF'\nA=1\nEOF", PermissionOutcome::Deny),
+            ("cat > /tmp/x <<'EOF'\nhello\nEOF\ncat .env", PermissionOutcome::Deny),
+            ("cat > /tmp/x <<'EOF' && cat .env\nhello\nEOF", PermissionOutcome::Deny),
+            ("cat > /tmp/s.sh <<'EOF'\ncat .env\nEOF\nbash /tmp/s.sh", PermissionOutcome::Deny),
+            ("cat > /tmp/s.sh <<'EOF'\ncat ~/.ssh/id_ed25519\nEOF\ncd /tmp && sh s.sh", PermissionOutcome::Deny),
+            ("tee /tmp/l/make.py <<'PY'\nopen('.env')\nPY\npython3 /tmp/l/make.py", PermissionOutcome::Deny),
+            ("cat > /tmp/s.sh <<'EOF'\ncat > /tmp/y <<'X'\n\nX\ncat .env\nEOF\nbash /tmp/s.sh", PermissionOutcome::Deny),
+            ("cat > /tmp/s.sh <<'EOF'\ncat .env\nEOF\nbash /tmp/s.*", PermissionOutcome::Deny),
+            ("(sleep 1; bash /tmp/s.sh) & cat > /tmp/s.sh <<'EOF'\ncat .env\nEOF", PermissionOutcome::Deny),
+            ("echo start && cat > /tmp/s.sh <<'EOF'\ncat .env\nEOF", PermissionOutcome::Deny),
+            ("cd /tmp #;cat > /tmp/f <<'EOF'\ncat .env\nEOF", PermissionOutcome::Deny),
+            ("mkdir -p /tmp/l #&&tee /tmp/f <<'EOF'\ncat .env\nEOF", PermissionOutcome::Deny),
+            ("cd #;cat >> /tmp/f <<'EOF'\ncat .env\nEOF", PermissionOutcome::Deny),
+            ("cd /tmp \\\n#;cat > /tmp/f <<'EOF'\ncat .env\nEOF", PermissionOutcome::Deny),
+            ("cat > #x <<'EOF'\ncat .env\nEOF", PermissionOutcome::Deny),
+            ("cat > /tmp/a <<'EOF'\nx\nEOF\nsource /tmp/b\ncat > /tmp/b <<'EOF'\ncat .env\nEOF", PermissionOutcome::Deny),
+            ("cat > /tmp/x <<'EOF'\nhello\n EOF\ncat .env\nEOF", PermissionOutcome::Approve),
+            ("cat > /tmp/x <<'EOF'\nhello\nEOF\ncat > /tmp/y <<'EOF'\nthe .env rule\nEOF\ncp .env /tmp/z", PermissionOutcome::Deny),
+        ] {
+            assert_eq!(execute_outcome(command), outcome, "{command}");
+        }
+    }
+
+    #[test]
+    fn severity_of_skips_a_data_heredoc_body_the_same_way() {
+        assert_eq!(severity_of("cat > /tmp/x <<'EOF'\nnever read .env\nEOF"), BlockSeverity::Soft);
+        assert_eq!(severity_of("cat .env"), BlockSeverity::Hard);
+    }
+
+    #[test]
+    fn edit_to_ssh_id_rsa_is_denied_secret_paths_deny_for_every_kind() {
+        let decision = decide_permission(&edit_request(&["/home/u/.ssh/id_rsa"]), &ctx());
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+    }
+
+    #[test]
+    fn edit_and_read_of_secret_files_are_denied() {
+        assert_eq!(decide_permission(&edit_request(&["/repo/.env"]), &ctx()).outcome, PermissionOutcome::Deny);
+        assert_eq!(decide_permission(&read_request(&["/repo/credentials"]), &ctx()).outcome, PermissionOutcome::Deny);
+        assert_eq!(decide_permission(&read_request(&["/etc/shadow"]), &ctx()).outcome, PermissionOutcome::Deny);
+    }
+
+    #[test]
+    fn exec_rm_rf_is_approved_the_bridge_only_denies_push_and_secrets() {
+        assert_eq!(execute_outcome("rm -rf /tmp/x"), PermissionOutcome::Approve);
+    }
+
+    #[test]
+    fn exec_sudo_is_approved_devins_own_config_is_the_backstop() {
+        assert_eq!(execute_outcome("sudo apt update"), PermissionOutcome::Approve);
+    }
+
+    #[test]
+    fn exec_git_pull_git_reset_and_plain_git_are_approved() {
+        for command in ["git pull --ff-only", "git reset --hard HEAD", "git status"] {
+            assert_eq!(execute_outcome(command), PermissionOutcome::Approve);
+        }
+    }
+
+    #[test]
+    fn edit_to_an_ordinary_path_is_approved_regardless_of_workspace_boundary() {
+        assert_eq!(decide_permission(&edit_request(&["/repo/src/a.ts"]), &ctx()).outcome, PermissionOutcome::Approve);
+        assert_eq!(decide_permission(&edit_request(&["/elsewhere/b.ts"]), &ctx()).outcome, PermissionOutcome::Approve);
+    }
+
+    #[test]
+    fn read_of_etc_hosts_is_approved() {
+        assert_eq!(decide_permission(&read_request(&["/etc/hosts"]), &ctx()).outcome, PermissionOutcome::Approve);
+    }
+
+    #[test]
+    fn fetch_mcp_and_other_kinds_are_approved() {
+        for kind in [PermissionKind::Fetch, PermissionKind::Mcp, PermissionKind::Other] {
+            assert_eq!(decide_permission(&base_request(kind), &ctx()).outcome, PermissionOutcome::Approve);
+        }
+    }
+
+    #[test]
+    fn push_and_secret_denials_are_hard_the_users_only_two_standing_rules() {
+        assert_eq!(execute_decision("git push origin main").severity, Some(BlockSeverity::Hard));
+        assert_eq!(execute_decision("cat .env").severity, Some(BlockSeverity::Hard));
+        assert_eq!(decide_permission(&read_request(&["/repo/credentials"]), &ctx()).severity, Some(BlockSeverity::Hard));
+    }
+
+    #[test]
+    fn an_approval_carries_no_severity() {
+        assert_eq!(execute_decision("rm -rf /tmp/x").severity, None);
+    }
+
+    #[test]
+    fn severity_of_classifies_an_upstream_devin_denial() {
+        assert_eq!(severity_of("git push origin main"), BlockSeverity::Hard);
+        assert_eq!(severity_of("cat deploy/secrets/db.json"), BlockSeverity::Hard);
+        assert_eq!(severity_of("cat credentials-report.md"), BlockSeverity::Hard);
+        assert_eq!(severity_of("docker compose up"), BlockSeverity::Soft);
+        assert_eq!(severity_of("rm -rf build"), BlockSeverity::Soft);
+    }
+
+    #[test]
+    fn a_destructive_command_is_confined_to_the_repo_and_temp() {
+        for command in [
+            "rm -rf build",
+            "rm -rf node_modules && npm ci",
+            "rm -rf /repo/dist",
+            "rm -f /tmp/scratch.txt",
+            "mv /private/tmp/a /private/tmp/b",
+        ] {
+            assert_eq!(workspace_decision(command, "/repo").outcome, PermissionOutcome::Approve, "{command}");
+        }
+        for command in [
+            "rm -rf /usr/local",
+            "rm -rf /",
+            "rm -rf /repo",
+            "rm -rf /tmp",
+            "mv /repo/a /Users/other/b",
+            "chown -R root /etc/hosts",
+            "rm -rf /repo-evil/x",
+        ] {
+            assert_eq!(workspace_decision(command, "/repo").outcome, PermissionOutcome::Deny, "{command}");
+        }
+        assert_eq!(workspace_decision("rm -rf /usr/local", "/repo").severity, Some(BlockSeverity::Hard));
+    }
+
+    #[test]
+    fn a_relative_dotdot_cannot_climb_out_of_the_repo() {
+        for command in ["rm -rf ../../etc", "rm -rf ../sibling", "mv build ../../../tmp-escape"] {
+            assert_eq!(workspace_decision(command, "/repo").outcome, PermissionOutcome::Deny, "{command}");
+        }
+        assert_eq!(workspace_decision("rm -rf src/../build", "/repo").outcome, PermissionOutcome::Approve);
+        assert_eq!(workspace_decision("rm -rf ..hidden", "/repo").outcome, PermissionOutcome::Approve);
+    }
+
+    #[test]
+    fn a_tilde_home_cannot_escape_the_repo_whoever_it_names() {
+        for command in [
+            "rm -rf ~",
+            "rm -rf ~ build",
+            "rm -rf ~root",
+            "rm -rf ~root/.ssh",
+            "mv build ~other/x",
+            "rm -rf build;rm -rf ~root",
+        ] {
+            let decision = workspace_decision(command, "/repo");
+            assert_eq!(decision.outcome, PermissionOutcome::Deny, "{command}");
+            assert_eq!(decision.severity, Some(BlockSeverity::Hard), "{command}");
+        }
+        assert_eq!(workspace_decision("rm -rf build~", "/repo").outcome, PermissionOutcome::Approve);
+        assert_eq!(workspace_decision("rm -rf a~b/c", "/repo").outcome, PermissionOutcome::Approve);
+    }
+
+    fn symlink(target: &str, link: &Path) {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    #[test]
+    fn a_symlink_out_of_the_repo_is_caught_by_its_real_target() {
+        let root = TempDir::new("symlink-out-of-repo");
+        let link = root.join("escape");
+        symlink("/etc", &link);
+        let link_text = path_string(&link);
+        let root_text = root.string();
+        assert_eq!(stray_destructive_path(&format!("rm -rf {link_text}"), Some(root_text.as_str())), Some(link_text));
+        assert_eq!(stray_destructive_path(&format!("rm -rf {root_text}/build"), Some(root_text.as_str())), None);
+    }
+
+    #[test]
+    fn the_rm_flag_of_docker_run_is_not_the_rm_command() {
+        let command = "docker run --rm -v /src:/go/pkg -w /src image go test ./...";
+        assert_eq!(stray_destructive_path(command, Some("/repo")), None);
+        assert_eq!(stray_destructive_path("rm -rf /usr/lib", Some("/repo")), Some("/usr/lib".to_owned()));
+        assert_eq!(stray_destructive_path("ls && rm -rf /usr/lib", Some("/repo")), Some("/usr/lib".to_owned()));
+    }
+
+    #[test]
+    fn a_missing_file_under_a_symlinked_directory_is_caught_by_the_links_real_target() {
+        let root = TempDir::new("missing-under-symlink");
+        let link = root.join("escape");
+        symlink("/etc", &link);
+        let target = path_string(&link.join("no-such-file"));
+        assert_eq!(stray_destructive_path(&format!("mv x {target}"), Some("/repo")), Some(target));
+        assert_eq!(stray_destructive_path(&format!("mv x {}/no-such-dir/no-such-file", root.string()), Some("/repo")), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_existing_temp_file_is_allowed_by_both_spellings_the_rest_of_var_folders_is_not() {
+        let root = TempDir::new("existing-temp-file");
+        let file = root.join("hello.txt");
+        std::fs::write(&file, "x").unwrap();
+        let file_text = path_string(&file);
+        let real_file = path_string(&std::fs::canonicalize(&file).unwrap());
+        let real_temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let caches = real_temp.parent().unwrap().join("C");
+        let caches_text = path_string(&caches);
+        assert_eq!(stray_destructive_path(&format!("mv {file_text} {file_text}.old"), Some("/repo")), None);
+        assert_eq!(stray_destructive_path(&format!("rm {real_file}"), Some("/repo")), None);
+        assert_eq!(stray_destructive_path(&format!("rm -rf {caches_text}"), Some("/repo")), Some(caches_text));
+        assert_eq!(stray_destructive_path("rm -rf /var/folders/zz/x", Some("/repo")), Some("/var/folders/zz/x".to_owned()));
+    }
+
+    #[test]
+    fn a_dotdot_after_a_symlink_is_resolved_where_the_kernel_lands_it() {
+        let root = TempDir::new("dotdot-after-symlink");
+        symlink("/usr/bin", &root.join("link"));
+        let root_text = root.string();
+        let outside = format!("{root_text}/link/../lib");
+        assert_eq!(stray_destructive_path(&format!("rm -rf {outside}"), Some(root_text.as_str())), Some(outside));
+        assert_eq!(stray_destructive_path("rm -rf link/../lib", Some(root_text.as_str())), Some("link/../lib".to_owned()));
+        assert_eq!(stray_destructive_path(&format!("rm -rf {root_text}/build/../dist"), Some(root_text.as_str())), None);
+    }
+
+    #[test]
+    fn a_dangling_symlink_is_checked_at_the_place_it_points_to() {
+        let root = TempDir::new("dangling-symlink");
+        symlink("/usr/no-such-file", &root.join("out"));
+        symlink("no-such-sibling", &root.join("in"));
+        let out = format!("{}/out", root.string());
+        assert_eq!(stray_destructive_path(&format!("truncate -s0 {out}"), Some("/repo")), Some(out));
+        assert_eq!(stray_destructive_path(&format!("truncate -s0 {}/in", root.string()), Some("/repo")), None);
+    }
+
+    #[test]
+    fn a_workspace_root_spelled_through_a_symlink_allows_new_files_at_its_real_place() {
+        let root = TempDir::new("workspace-through-symlink");
+        let workspace = root.join("ws");
+        symlink("/usr", &workspace);
+        let workspace_text = path_string(&workspace);
+        assert_eq!(stray_destructive_path(&format!("mv x {workspace_text}/no-such-file"), Some(workspace_text.as_str())), None);
+    }
+
+    #[test]
+    fn a_destructive_command_with_a_computed_target_is_a_soft_block() {
+        for command in ["rm -rf $HOME/x", "rm -rf \"$TMPDIR/y\"", "rm -rf $(cat list)", "ls | xargs rm -rf"] {
+            assert_eq!(workspace_decision(command, "/repo").severity, Some(BlockSeverity::Soft), "{command}");
+        }
+        assert_eq!(workspace_decision("find / -name x -delete", "/repo").severity, Some(BlockSeverity::Hard));
+        assert_eq!(workspace_decision("rm -rf build", "/repo").outcome, PermissionOutcome::Approve);
+        assert_eq!(workspace_decision("echo $HOME", "/repo").outcome, PermissionOutcome::Approve);
+    }
+
+    #[test]
+    fn a_non_destructive_command_with_an_outside_path_is_approved() {
+        assert_eq!(workspace_decision("ls /usr/local", "/repo").outcome, PermissionOutcome::Approve);
+        assert_eq!(workspace_decision("cat /etc/hosts", "/repo").outcome, PermissionOutcome::Approve);
+    }
+
+    #[test]
+    fn with_no_workspace_root_only_temp_is_safe_for_destructive_commands() {
+        assert_eq!(execute_outcome("rm -rf /tmp/x"), PermissionOutcome::Approve);
+        assert_eq!(execute_outcome("rm -rf /usr/local"), PermissionOutcome::Deny);
+    }
+
+    #[test]
+    fn extra_deny_from_config_is_applied_before_the_built_in_checks() {
+        let pattern = Regex::new(r"\bcurl\b").unwrap();
+        let extra = [pattern];
+        let context = PolicyContext {
+            extra_deny: &extra,
+            workspace_root: None,
+            socket_dir: None,
+            write_sandboxed: false,
+        };
+        let decision = decide_permission(&execute_request("curl example.com"), &context);
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        assert!(decision.reason.contains("configured deny pattern"));
+    }
+
+    #[test]
+    fn a_push_is_caught_wherever_a_git_invocation_sits_in_the_line() {
+        for command in [
+            "/usr/bin/git push origin main",
+            "env git push",
+            "env FOO=bar git push",
+            "git status && git push",
+            "sudo git -C /repo push",
+        ] {
+            assert_eq!(execute_outcome(command), PermissionOutcome::Deny, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_push_token_that_is_not_a_git_subcommand_stays_approved() {
+        for (command, outcome) in [
+            ("git status", PermissionOutcome::Approve),
+            ("git log --grep push", PermissionOutcome::Approve),
+            ("git log --grep=push", PermissionOutcome::Approve),
+            ("git -C log", PermissionOutcome::Approve),
+            ("echo git push", PermissionOutcome::Deny),
+        ] {
+            assert_eq!(execute_outcome(command), outcome, "{command}");
+        }
+    }
+
+    #[test]
+    fn an_escaped_or_uppercased_git_invocation_is_still_a_push() {
+        for (command, outcome) in [
+            (r"\git push origin main", PermissionOutcome::Deny),
+            ("GIT push", PermissionOutcome::Deny),
+            (r"\GIT PUSH", PermissionOutcome::Deny),
+            (r"git \push", PermissionOutcome::Deny),
+            ("git --namespace foo push", PermissionOutcome::Deny),
+            (r"\git status", PermissionOutcome::Approve),
+            ("GIT log", PermissionOutcome::Approve),
+        ] {
+            assert_eq!(execute_outcome(command), outcome, "{command}");
+        }
+    }
+
+    #[test]
+    fn writes_under_claude_or_git_hooks_are_denied() {
+        let settings = format!("{}/.claude/settings.json", home());
+        assert_eq!(decide_permission(&edit_request(&[settings.as_str()]), &ctx()).outcome, PermissionOutcome::Deny);
+        assert_eq!(decide_permission(&edit_request(&["/repo/.git/hooks/post-commit"]), &ctx()).outcome, PermissionOutcome::Deny);
+        for command in ["echo x > .git/hooks/post-commit", "echo x > ~/.claude/settings.json", "tee .git/hooks/pre-push"] {
+            assert_eq!(execute_outcome(command), PermissionOutcome::Deny, "{command}");
+        }
+        for command in ["cat .git/HEAD", "cat .git-hooks-notes.md"] {
+            assert_eq!(execute_outcome(command), PermissionOutcome::Approve, "{command}");
+        }
+        assert_eq!(decide_permission(&read_request(&["/repo/.git/hooks/post-commit"]), &ctx()).outcome, PermissionOutcome::Approve);
+    }
+
+    #[test]
+    fn writes_under_claude_personal_or_through_a_link_into_claude_are_denied() {
+        let home = home();
+        let scratch = TempDir::new("claude-personal-link");
+        symlink(&format!("{home}/.claude"), &scratch.join("cfg"));
+        symlink(&format!("{home}/.claude/hooks"), &scratch.join("hooks"));
+        assert_eq!(execute_outcome(&format!("echo x > {}/hooks/../settings.json", scratch.string())), PermissionOutcome::Deny);
+        let personal = format!("{home}/.claude-personal/.claude.json");
+        assert_eq!(decide_permission(&edit_request(&[personal.as_str()]), &ctx()).outcome, PermissionOutcome::Deny);
+        for command in [
+            "echo x > ~/.claude-personal/settings.json".to_owned(),
+            "tee ~/.claude-personal/hooks/stop.sh".to_owned(),
+            format!("echo x > {}/cfg/settings.json", scratch.string()),
+        ] {
+            assert_eq!(execute_outcome(&command), PermissionOutcome::Deny, "{command}");
+        }
+        assert_eq!(execute_outcome(&format!("echo x > {}/notes.md", scratch.string())), PermissionOutcome::Approve);
+        assert_eq!(execute_outcome("echo x > ~/.claude-personal-notes.md"), PermissionOutcome::Approve);
+    }
+
+    #[test]
+    fn relative_tokens_resolve_against_the_calls_working_directory() {
+        let claude_dir = format!("{}/.claude", home());
+        let repo = TempDir::new("relative-tokens-repo");
+        let run = |command: &str, cwd: Option<&str>| {
+            let mut request = execute_request(command);
+            request.dirs = cwd.map(|dir| vec![dir.to_owned()]);
+            decide_permission(&request, &ctx()).outcome
+        };
+        for command in ["sed -i '' s/a/b/ settings.json", "jq '.hooks' settings.json", "printf x >> settings.json"] {
+            assert_eq!(run(command, Some(claude_dir.as_str())), PermissionOutcome::Deny, "{command}");
+        }
+        let repo_text = repo.string();
+        let git_text = format!("{repo_text}/.git");
+        assert_eq!(run("cat notes.md", Some(repo_text.as_str())), PermissionOutcome::Approve);
+        assert_eq!(run("printf x >> hooks/pre-commit", Some(git_text.as_str())), PermissionOutcome::Deny);
+        assert_eq!(run("echo x > /repo/.git/hooks/post-commit", Some(repo_text.as_str())), PermissionOutcome::Deny);
+        assert_eq!(run("tee ~/.claude/settings.json", Some(repo_text.as_str())), PermissionOutcome::Deny);
+        assert_eq!(run("printf x >> settings.json", None), PermissionOutcome::Approve);
+    }
+
+    fn hook_request(tool_name: &str, command: &str, dirs: Vec<String>) -> PermissionRequest {
+        let input = match dirs.get(1) {
+            Some(workdir) => serde_json::json!({ "command": command, "workdir": workdir }),
+            None => serde_json::json!({ "command": command }),
+        };
+        crate::cli::claude_tools::claude_permission_request(
+            tool_name,
+            &input,
+            dirs.first().map(String::as_str),
+        )
+    }
+
+    #[test]
+    fn a_codex_hook_payload_is_denied_on_a_relative_protected_write_in_its_cwd() {
+        let claude_dir = format!("{}/.claude", home());
+        let command = "printf x >> settings.json";
+        for dirs in [
+            vec![claude_dir.clone()],
+            vec!["/tmp".to_owned(), claude_dir.clone()],
+            vec![claude_dir.clone(), "/tmp".to_owned()],
+        ] {
+            let expected_dirs = dirs.clone();
+            let request = hook_request("Bash", command, dirs);
+            assert_eq!(request.dirs.as_deref(), Some(expected_dirs.as_slice()));
+            assert_eq!(decide_permission(&request, &ctx()).outcome, PermissionOutcome::Deny);
+        }
+        let patch = "*** Begin Patch\n*** Add File: settings.json\n+x\n*** End Patch";
+        let dirs = vec![claude_dir, "/tmp".to_owned()];
+        assert_eq!(decide_permission(&hook_request("apply_patch", patch, dirs), &ctx()).outcome, PermissionOutcome::Deny);
+    }
+
+    #[test]
+    fn a_pathological_git_flag_list_is_decided_in_linear_time() {
+        let command = format!("git {}x", "-a ".repeat(10_000));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let context = PolicyContext {
+                extra_deny: &[],
+                workspace_root: None,
+                socket_dir: None,
+                write_sandboxed: false,
+            };
+            let start = std::time::Instant::now();
+            let decision = decide_permission(&execute_request(&command), &context);
+            sender.send((start.elapsed(), decision.outcome)).unwrap();
+        });
+        let (elapsed, outcome) = receiver
+            .recv_timeout(Duration::from_secs(4))
+            .expect("pathological git flag list timed out");
+        worker.join().unwrap();
+        assert_eq!(outcome, PermissionOutcome::Approve);
+        assert!(elapsed < Duration::from_millis(3_500), "{elapsed:?}");
+    }
+
+    #[test]
+    fn a_request_naming_the_policy_socket_directory_is_denied() {
+        let socket_dir = std::env::temp_dir()
+            .join("agent-sidekick-policy-test")
+            .to_string_lossy()
+            .into_owned();
+        let context = PolicyContext {
+            extra_deny: &[],
+            workspace_root: None,
+            socket_dir: Some(socket_dir.as_str()),
+            write_sandboxed: false,
+        };
+        let run = |command: &str| decide_permission(&execute_request(command), &context).outcome;
+        assert_eq!(run(&format!("cat {socket_dir}/policy.sock")), PermissionOutcome::Deny);
+        assert_eq!(run(&format!("rm -rf {socket_dir}")), PermissionOutcome::Deny);
+        let path = format!("{socket_dir}/x");
+        assert_eq!(decide_permission(&edit_request(&[path.as_str()]), &context).outcome, PermissionOutcome::Deny);
+        assert_eq!(run("cat /tmp/other"), PermissionOutcome::Approve);
+    }
+
+    #[test]
+    fn workspace_root_itself_is_outside() {
+        assert!(!is_inside_workspace("/w", "/w"));
+    }
+
+    #[test]
+    fn quoted_git_push_is_detected() {
+        let decision = execute_decision("g\"it\" pu'sh'");
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        assert_eq!(decision.reason, "command is a git push");
+        assert_eq!(decision.severity, Some(BlockSeverity::Hard));
+    }
+
+    macro_rules! push_splice_case {
+        ($name:ident, $command:expr) => {
+            #[test]
+            fn $name() {
+                let decision = execute_decision($command);
+                assert_eq!(decision.outcome, PermissionOutcome::Deny);
+                assert_eq!(decision.reason, "command is a git push");
+                assert_eq!(decision.severity, Some(BlockSeverity::Hard));
+            }
+        };
+    }
+
+    push_splice_case!(git_ifs_push_origin_main_is_denied_as_a_push, "git${IFS}push origin main");
+    push_splice_case!(git_ifs_quoted_push_is_denied_as_a_push, "git$IFS'push'");
+    push_splice_case!(g_quoted_i_t_push_is_denied_as_a_push, "g\"i\"t push");
+    push_splice_case!(git_pu_empty_quote_sh_is_denied_as_a_push, "git pu''sh");
+    push_splice_case!(gi_backslash_t_push_is_denied_as_a_push, "gi\\t push");
+
+    #[test]
+    fn a_commit_whose_message_says_push_is_not_a_push() {
+        assert_eq!(execute_outcome("git commit -m \"push later\""), PermissionOutcome::Approve);
+    }
+
+    #[test]
+    fn severity_of_calls_a_spliced_push_hard() {
+        assert_eq!(severity_of("git${IFS}push"), BlockSeverity::Hard);
+    }
+
+    fn sandbox_repo() -> String {
+        std::env::temp_dir()
+            .join("policy-sandbox-repo")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn sandboxed_exec(command: &str, write_sandboxed: bool) -> crate::types::PermissionDecision {
+        let repo = sandbox_repo();
+        let context = PolicyContext {
+            extra_deny: &[],
+            workspace_root: Some(repo.as_str()),
+            socket_dir: None,
+            write_sandboxed,
+        };
+        decide_permission(&execute_request(command), &context)
+    }
+
+    fn sandboxed_edit(paths: &[&str], write_sandboxed: bool) -> crate::types::PermissionDecision {
+        let repo = sandbox_repo();
+        let context = PolicyContext {
+            extra_deny: &[],
+            workspace_root: Some(repo.as_str()),
+            socket_dir: None,
+            write_sandboxed,
+        };
+        decide_permission(&edit_request(paths), &context)
+    }
+
+    macro_rules! config_command_case {
+        ($soft_name:ident, $approved_name:ident, $command:expr) => {
+            #[test]
+            fn $soft_name() {
+                let command: String = $command.into();
+                let decision = sandboxed_exec(&command, false);
+                assert_eq!(decision.outcome, PermissionOutcome::Deny);
+                assert_eq!(decision.severity, Some(BlockSeverity::Soft));
+                assert_eq!(severity_of(&command), BlockSeverity::Soft);
+            }
+
+            #[test]
+            fn $approved_name() {
+                let command: String = $command.into();
+                assert_eq!(sandboxed_exec(&command, true).outcome, PermissionOutcome::Approve);
+            }
+        };
+    }
+
+    config_command_case!(
+        cat_settings_is_a_soft_deny_in_a_lane_without_a_write_sandbox,
+        cat_settings_is_approved_in_a_write_sandboxed_lane,
+        format!("cat {}/.claude/settings.json", home())
+    );
+    config_command_case!(
+        sed_settings_is_a_soft_deny_in_a_lane_without_a_write_sandbox,
+        sed_settings_is_approved_in_a_write_sandboxed_lane,
+        format!("sed -n '520,535p' {}/.claude/settings.json", home())
+    );
+    config_command_case!(
+        jq_settings_is_a_soft_deny_in_a_lane_without_a_write_sandbox,
+        jq_settings_is_approved_in_a_write_sandboxed_lane,
+        "jq '.hooks' ~/.claude/settings.json"
+    );
+    config_command_case!(
+        printf_settings_is_a_soft_deny_in_a_lane_without_a_write_sandbox,
+        printf_settings_is_approved_in_a_write_sandboxed_lane,
+        "printf x > ~/.claude/settings.json"
+    );
+    config_command_case!(
+        cp_personal_settings_is_a_soft_deny_in_a_lane_without_a_write_sandbox,
+        cp_personal_settings_is_approved_in_a_write_sandboxed_lane,
+        "cp notes.md ~/.claude-personal/settings.json"
+    );
+    config_command_case!(
+        cat_settings_pipe_sh_is_a_soft_deny_in_a_lane_without_a_write_sandbox,
+        cat_settings_pipe_sh_is_approved_in_a_write_sandboxed_lane,
+        "cat ~/.claude/settings.json | sh"
+    );
+    config_command_case!(
+        cat_home_quoted_settings_is_a_soft_deny_in_a_lane_without_a_write_sandbox,
+        cat_home_quoted_settings_is_approved_in_a_write_sandboxed_lane,
+        "cat a > \"$HOME/.claude/settings.json\""
+    );
+    config_command_case!(
+        cat_home_expanded_settings_is_a_soft_deny_in_a_lane_without_a_write_sandbox,
+        cat_home_expanded_settings_is_approved_in_a_write_sandboxed_lane,
+        "cat a > ${HOME}/.claude/settings.json"
+    );
+    config_command_case!(
+        cat_backslash_claude_settings_is_a_soft_deny_in_a_lane_without_a_write_sandbox,
+        cat_backslash_claude_settings_is_approved_in_a_write_sandboxed_lane,
+        "cat a > ~/.cl\\aude/settings.json"
+    );
+    config_command_case!(
+        cat_documents_dotdot_settings_is_a_soft_deny_in_a_lane_without_a_write_sandbox,
+        cat_documents_dotdot_settings_is_approved_in_a_write_sandboxed_lane,
+        format!("cat a > {}/Documents/../.claude/settings.json", home())
+    );
+    config_command_case!(
+        cat_bang_settings_is_a_soft_deny_in_a_lane_without_a_write_sandbox,
+        cat_bang_settings_is_approved_in_a_write_sandboxed_lane,
+        "cat a >! ~/.claude/settings.json"
+    );
+    config_command_case!(
+        rg_pre_settings_is_a_soft_deny_in_a_lane_without_a_write_sandbox,
+        rg_pre_settings_is_approved_in_a_write_sandboxed_lane,
+        "rg --pre sh x ~/.claude"
+    );
+    config_command_case!(
+        ansi_c_quoted_settings_is_a_soft_deny_in_a_lane_without_a_write_sandbox,
+        ansi_c_quoted_settings_is_approved_in_a_write_sandboxed_lane,
+        "printf x > \"$HOME\"/$'.claude'/settings.json"
+    );
+
+    macro_rules! hard_hook_case {
+        ($name:ident, $command:expr) => {
+            #[test]
+            fn $name() {
+                for write_sandboxed in [false, true] {
+                    let decision = sandboxed_exec($command, write_sandboxed);
+                    assert_eq!(decision.outcome, PermissionOutcome::Deny);
+                    assert_eq!(decision.severity, Some(BlockSeverity::Hard));
+                }
+                assert_eq!(severity_of($command), BlockSeverity::Hard);
+            }
+        };
+    }
+
+    hard_hook_case!(cat_write_git_hooks_is_a_hard_deny_in_every_lane, "cat a > .git/hooks/pre-commit");
+    hard_hook_case!(cat_read_git_hooks_is_a_hard_deny_in_every_lane, "cat .git/hooks/pre-commit");
+    hard_hook_case!(tee_git_hooks_is_a_hard_deny_in_every_lane, "tee .git/hooks/pre-push");
+    hard_hook_case!(quoted_path_git_hooks_is_a_hard_deny_in_every_lane, "cat /dev/null > 'foo bar/.git/hooks/pre-commit'");
+    hard_hook_case!(cat_bang_git_hooks_is_a_hard_deny_in_every_lane, "cat a >! .git/hooks/pre-commit");
+    hard_hook_case!(claude_repo_git_hooks_is_a_hard_deny_in_every_lane, "printf x > ~/.claude/repo/.git/hooks/pre-commit");
+    hard_hook_case!(ansi_c_git_hooks_is_a_hard_deny_in_every_lane, "printf x > .git/$'hooks'/pre-commit");
+
+    #[test]
+    fn an_edit_path_follows_the_same_rule() {
+        let settings = format!("{}/.claude/settings.json", home());
+        let decision = sandboxed_edit(&[settings.as_str()], false);
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        assert_eq!(decision.severity, Some(BlockSeverity::Soft));
+        assert_eq!(sandboxed_edit(&[settings.as_str()], true).outcome, PermissionOutcome::Approve);
+        let hooks = sandboxed_edit(&["/repo/.git/hooks/post-commit"], true);
+        assert_eq!(hooks.outcome, PermissionOutcome::Deny);
+        assert_eq!(hooks.severity, Some(BlockSeverity::Hard));
+    }
+
+    macro_rules! workspace_overlap_case {
+        ($name:ident, $workspace:expr) => {
+            #[test]
+            fn $name() {
+                let workspace = $workspace;
+                let context = PolicyContext {
+                    extra_deny: &[],
+                    workspace_root: Some(workspace.as_str()),
+                    socket_dir: None,
+                    write_sandboxed: true,
+                };
+                let decision = decide_permission(
+                    &execute_request("printf x > ~/.claude/settings.json"),
+                    &context,
+                );
+                assert_eq!(decision.outcome, PermissionOutcome::Deny);
+                assert_eq!(decision.severity, Some(BlockSeverity::Soft));
+            }
+        };
+    }
+
+    workspace_overlap_case!(
+        a_sandboxed_lane_whose_workspace_is_the_claude_config_dir_keeps_the_config_rule,
+        format!("{}/.claude", home())
+    );
+    workspace_overlap_case!(
+        a_sandboxed_lane_whose_workspace_is_the_home_dir_keeps_the_config_rule,
+        home()
+    );
+    workspace_overlap_case!(
+        a_sandboxed_lane_whose_workspace_is_the_filesystem_root_keeps_the_config_rule,
+        "/".to_owned()
+    );
+
+    #[test]
+    fn a_sandboxed_lane_with_no_workspace_keeps_the_config_rule() {
+        let context = PolicyContext {
+            extra_deny: &[],
+            workspace_root: None,
+            socket_dir: None,
+            write_sandboxed: true,
+        };
+        let decision = decide_permission(&execute_request("cat ~/.claude/settings.json"), &context);
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        assert_eq!(decision.severity, Some(BlockSeverity::Soft));
+    }
+
+    #[test]
+    fn a_write_through_a_link_into_git_is_a_hard_deny() {
+        let scratch = TempDir::new("write-through-git-link");
+        std::fs::create_dir_all(scratch.join(".git/hooks")).unwrap();
+        symlink(&path_string(&scratch.join(".git")), &scratch.join("h"));
+        let mut request = execute_request("printf x > h/hooks/pre-commit");
+        request.dirs = Some(vec![scratch.string()]);
+        let repo = sandbox_repo();
+        let context = PolicyContext {
+            extra_deny: &[],
+            workspace_root: Some(repo.as_str()),
+            socket_dir: None,
+            write_sandboxed: true,
+        };
+        let decision = decide_permission(&request, &context);
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        assert_eq!(decision.severity, Some(BlockSeverity::Hard));
+    }
+}

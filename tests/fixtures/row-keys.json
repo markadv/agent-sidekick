@@ -1,0 +1,5 @@
+[
+  {"ts": "2026-09-28T00:00:00.000Z", "site": "spec-gate", "ref": "session-1", "key": "570f06369a3f562a"},
+  {"ts": "2026-09-28T00:00:00.000Z", "site": "spec-gate", "ref": null, "key": "8899c00e0dc8e597"},
+  {"ts": "2026-09-23T01:02:03Z", "site": "spec-gate.sh", "ref": null, "key": "39592f57f99b97ec"}
+]
