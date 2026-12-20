@@ -25,7 +25,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - run: cargo build --release --locked --bin agent-sidekick
       - run: cargo install cargo-license --locked --version 0.6.1
-      - run: cargo license --locked > THIRD-PARTY-LICENSES.txt
+      - run: cargo license > THIRD-PARTY-LICENSES.txt
       - name: Package
         env:
           REF_NAME: ${{ github.ref_name }}
