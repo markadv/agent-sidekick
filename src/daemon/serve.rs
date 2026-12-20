@@ -29,7 +29,7 @@ use crate::watch::{unknown_run_line, WatchMsg};
 struct ServeState {
     pool: Pool,
     roles: Arc<Roles>,
-    owed: Owed,
+    owed: Option<Owed>,
     default_timeout_ms: u64,
     idle_exit_ms: u64,
     started: Instant,
@@ -329,7 +329,7 @@ pub fn run_serve() -> i32 {
                                             state.default_timeout_ms,
                                             cwd,
                                             Some(Arc::clone(&state.roles)),
-                                            Some(Arc::clone(&state.owed)),
+                                            state.owed.as_ref().map(Arc::clone),
                                         );
                                         let served = match tools.serve((reader, send_half)).await {
                                             Ok(served) => served,

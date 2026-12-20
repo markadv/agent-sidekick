@@ -89,7 +89,7 @@ pub struct Runtime {
     pub config: SidekickConfig,
     pub pool: Pool,
     pub roles: Arc<Roles>,
-    pub owed: Owed,
+    pub owed: Option<Owed>,
 }
 
 /// The config named by AGENT_SIDEKICK_CONFIG, else the default path, with the process environment.
@@ -105,11 +105,16 @@ pub fn load_runtime(reload: &str) -> Result<Runtime, String> {
     let config = load_sidekick_config()?;
     let adapters = load_adapters(config.adapters_path.as_deref())?;
     let roles = load_roles(config.roles_path.as_deref(), &adapters)?;
-    let ledger = Arc::new(Mutex::new(VerdictLedger::new(config.events_path.clone())));
-    let tracker = Arc::clone(&ledger);
-    let on_recorded: OnRecorded = Box::new(move |event| crate::pool::lock(&tracker).track(event));
-    let pool = create_real_pool(&config, adapters, reload, Some(on_recorded));
-    let owed: Owed = Arc::new(move || crate::pool::lock(&ledger).owed());
+    let (owed, on_recorded) = if config.verdict_ledger {
+        let ledger = Arc::new(Mutex::new(VerdictLedger::new(config.events_path.clone())));
+        let tracker = Arc::clone(&ledger);
+        let on_recorded: OnRecorded = Box::new(move |event| crate::pool::lock(&tracker).track(event));
+        let owed: Owed = Arc::new(move || crate::pool::lock(&ledger).owed());
+        (Some(owed), Some(on_recorded))
+    } else {
+        (None, None)
+    };
+    let pool = create_real_pool(&config, adapters, reload, on_recorded);
     Ok(Runtime { config, pool, roles: Arc::new(roles), owed })
 }
 

@@ -112,7 +112,7 @@ fn run_stdio() -> i32 {
         runtime.config.default_timeout_ms as u64,
         default_cwd,
         Some(runtime.roles),
-        Some(runtime.owed),
+        runtime.owed,
     );
     let executor = match tokio::runtime::Runtime::new() {
         Ok(executor) => executor,
