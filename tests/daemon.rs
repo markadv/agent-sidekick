@@ -213,7 +213,8 @@ async fn concurrent_first_connects_leave_one_serve() {
     let fixture = Fixture::new(LONG_IDLE_MS);
     let (first, second) = tokio::join!(fixture.client(), fixture.client());
 
-    assert_eq!(serve_count(&fixture.config_path()), 1);
+    // The serve that lost the lock exits only after its next 100 ms probe finds the winner.
+    wait_until("one serve", Duration::from_secs(3), || serve_count(&fixture.config_path()) == 1).await;
 
     first.cancel().await.expect("first client closes");
     second.cancel().await.expect("second client closes");
