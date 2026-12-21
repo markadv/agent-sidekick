@@ -18,7 +18,14 @@ name="agent-sidekick-$tag-$arch-$os"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-curl -fsSL "$repo/releases/download/$tag/$name.tar.gz" | tar -xz -C "$tmp"
+curl -fsSL -o "$tmp/$name.tar.gz" "$repo/releases/download/$tag/$name.tar.gz"
+curl -fsSL -o "$tmp/$name.tar.gz.sha256" "$repo/releases/download/$tag/$name.tar.gz.sha256"
+if command -v sha256sum >/dev/null 2>&1; then
+  (cd "$tmp" && sha256sum -c "$name.tar.gz.sha256" >/dev/null)
+else
+  (cd "$tmp" && shasum -a 256 -c "$name.tar.gz.sha256" >/dev/null)
+fi
+tar -xzf "$tmp/$name.tar.gz" -C "$tmp"
 mkdir -p "$bindir"
 install -m 755 "$tmp/$name/agent-sidekick" "$bindir/agent-sidekick"
 
