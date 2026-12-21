@@ -15,27 +15,40 @@ jobs:
         include:
           - { target: aarch64-apple-darwin, os: macos-latest }
           - { target: x86_64-apple-darwin, os: macos-15-intel }
-          - { target: x86_64-unknown-linux-gnu, os: ubuntu-24.04 }
-          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-24.04, musl: true }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, musl: true }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, exe: .exe }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - run: cargo build --release --locked --bin agent-sidekick
+      - if: matrix.musl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add "${{ matrix.target }}"
+      - run: cargo test --locked
+      - run: cargo build --release --locked --bin agent-sidekick --target ${{ matrix.target }}
       - run: cargo install cargo-license --locked --version 0.6.1
       - run: cargo license > THIRD-PARTY-LICENSES.txt
       - name: Package
+        shell: bash
         env:
           REF_NAME: ${{ github.ref_name }}
           TARGET: ${{ matrix.target }}
+          EXE: ${{ matrix.exe }}
         run: |
           name="agent-sidekick-${REF_NAME}-${TARGET}"
           mkdir "$name"
-          cp target/release/agent-sidekick LICENSE THIRD-PARTY-LICENSES.txt README.md "$name/"
+          cp "target/${TARGET}/release/agent-sidekick${EXE}" LICENSE THIRD-PARTY-LICENSES.txt README.md "$name/"
           tar -czf "$name.tar.gz" "$name"
-          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          if [ "$RUNNER_OS" = macOS ]; then
+            shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          else
+            sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.target }}
@@ -56,4 +69,43 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REF_NAME: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
-        run: gh release create "$REF_NAME" dist/* --repo "$REPO" --title "$REF_NAME" --generate-notes
+        run: |
+          flags=()
+          case "$REF_NAME" in *-rc*) flags+=(--prerelease) ;; esac
+          gh release create "$REF_NAME" dist/* --repo "$REPO" --title "$REF_NAME" --generate-notes "${flags[@]}"
+
+  pin:
+    needs: publish
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: markadv/agent-sidekick-plugin
+          ssh-key: ${{ secrets.PLUGIN_DEPLOY_KEY }}
+      - name: Pin the published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          mkdir hashes
+          gh release download "$REF_NAME" --repo "$REPO" --pattern '*.sha256' --dir hashes
+          hash_of() { cut -d' ' -f1 "hashes/agent-sidekick-${REF_NAME}-$1.tar.gz.sha256"; }
+          cat > plugin/sidekick-pin.json <<EOF
+          {
+            "version": "${REF_NAME}",
+            "release_url": "https://github.com/${REPO}/releases/download/${REF_NAME}",
+            "aarch64-apple-darwin": "$(hash_of aarch64-apple-darwin)",
+            "x86_64-apple-darwin": "$(hash_of x86_64-apple-darwin)",
+            "x86_64-unknown-linux-musl": "$(hash_of x86_64-unknown-linux-musl)",
+            "aarch64-unknown-linux-musl": "$(hash_of aarch64-unknown-linux-musl)",
+            "x86_64-pc-windows-msvc": "$(hash_of x86_64-pc-windows-msvc)"
+          }
+          EOF
+          jq --arg version "${REF_NAME#v}" '.version = $version' plugin/.claude-plugin/plugin.json > plugin.json.tmp
+          mv plugin.json.tmp plugin/.claude-plugin/plugin.json
+          git config user.name "release-bot"
+          git config user.email "release-bot@users.noreply.github.com"
+          git add -- plugin/sidekick-pin.json plugin/.claude-plugin/plugin.json
+          git commit -m "chore: pin agent-sidekick ${REF_NAME}"
+          git push
