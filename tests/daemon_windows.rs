@@ -46,7 +46,12 @@ fn the_serve_pipe_admits_only_the_current_user() {
         std::thread::sleep(Duration::from_millis(100));
     }
 
-    pipe_access::assert_pipe_admits_only_current_user(&socket_security::pipe_name(std::path::Path::new(&socket)));
+    let pipe = socket_security::pipe_name(std::path::Path::new(&socket));
+    pipe_access::assert_pipe_admits_only_current_user(&pipe);
+    // The dial check trusts the owner; an elevated runner's default owner would be BUILTIN\Administrators.
+    let client = std::fs::OpenOptions::new().read(true).open(format!(r"\\.\pipe\{pipe}")).expect("client opens the pipe");
+    let owner = socket_security::object_owner_sid(std::os::windows::io::AsRawHandle::as_raw_handle(&client)).expect("owner SID");
+    assert_eq!(owner, socket_security::current_user_sid().expect("current user SID"));
 }
 
 #[tokio::test]

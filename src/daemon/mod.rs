@@ -16,7 +16,7 @@ pub mod serve;
 
 pub(crate) use socket_security::listen;
 #[cfg(windows)]
-use socket_security::{current_user_sid, pipe_name, process_user_sid};
+use socket_security::{current_user_sid, object_owner_sid, pipe_name};
 
 use std::fs;
 use std::io;
@@ -230,26 +230,15 @@ pub async fn dial(socket: &Path) -> Result<Stream, DialError> {
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
-        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
+        // The owner, not the server's PID: a squatter's PID can be reused by a process of this user.
         let Stream::NamedPipe(pipe) = &stream;
         let pipe_name = pipe_name(socket);
-        let mut server_pid = 0;
-        if unsafe { GetNamedPipeServerProcessId(pipe.inner().as_raw_handle(), &mut server_pid) } == 0 {
-            return Err(DialError::Refused(format!("pipe {pipe_name} server process id: {}", io::Error::last_os_error())));
-        }
-        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, server_pid) };
-        if process.is_null() {
-            return Err(DialError::Refused(format!("pipe {pipe_name} server process {server_pid}: {}", io::Error::last_os_error())));
-        }
-        let server_sid = process_user_sid(process);
-        unsafe { CloseHandle(process) };
-        let server_sid = server_sid.map_err(|error| DialError::Refused(format!("pipe {pipe_name} server user SID: {error}")))?;
+        let owner_sid = object_owner_sid(pipe.inner().as_raw_handle())
+            .map_err(|error| DialError::Refused(format!("pipe {pipe_name} owner SID: {error}")))?;
         let current_sid = current_user_sid().map_err(|error| DialError::Refused(format!("pipe {pipe_name} current user SID: {error}")))?;
-        if server_sid != current_sid {
-            return Err(DialError::Refused(format!("pipe {pipe_name} runs as SID {server_sid}, not {current_sid}")));
+        if owner_sid != current_sid {
+            return Err(DialError::Refused(format!("pipe {pipe_name} is owned by SID {owner_sid}, not {current_sid}")));
         }
     }
     Ok(stream)
@@ -342,20 +331,6 @@ mod tests {
         assert!(is_newer("0.2.0-rc.10", "0.2.0-rc.2"));
         assert!(!is_newer("0.2.0-rc.1", "0.2.0"));
         assert!(!is_newer("0.2.0-rc.1", "0.2.0-rc.1"));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn reads_the_current_process_user_sid_by_pid() {
-        // CI has no second local user, so a different-user squat cannot run there.
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Threading::{GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-
-        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, GetCurrentProcessId()) };
-        assert!(!process.is_null(), "OpenProcess: {}", io::Error::last_os_error());
-        let sid = process_user_sid(process);
-        unsafe { CloseHandle(process) };
-        assert_eq!(sid.unwrap(), current_user_sid().unwrap());
     }
 
     #[cfg(unix)]
