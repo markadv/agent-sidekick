@@ -747,6 +747,10 @@ fn protected_kind_in(
         spelled = format!("{}{}", home, &spelled[5..]);
     } else if env_home_prefixed(&spelled, "${HOME}") {
         spelled = format!("{}{}", home, &spelled[7..]);
+    } else if env_home_prefixed(&spelled, "$USERPROFILE") {
+        spelled = format!("{}{}", home, &spelled[12..]);
+    } else if env_home_prefixed(&spelled, "${USERPROFILE}") {
+        spelled = format!("{}{}", home, &spelled[14..]);
     } else if cwd.is_some() && !is_absolute_path(&spelled) {
         spelled = resolve_path_from(cwd.unwrap_or_default(), &spelled);
     }
@@ -1251,8 +1255,25 @@ pub fn resolve_path_from(cwd: &str, target: &str) -> String {
     resolve_windows_path(target, Some(cwd))
 }
 
+/// Git Bash, Cygwin and WSL spell `C:\x` as `/c/x`, `/cygdrive/c/x` and `/mnt/c/x`.
+#[cfg(windows)]
+fn posix_drive_path(target: &str) -> Option<String> {
+    let rest = target
+        .strip_prefix("/cygdrive/")
+        .or_else(|| target.strip_prefix("/mnt/"))
+        .or_else(|| target.strip_prefix('/'))?;
+    let (drive, tail) = rest.split_once('/')?;
+    let letter = drive.chars().next()?;
+    if drive.len() != 1 || !letter.is_ascii_alphabetic() {
+        return None;
+    }
+    Some(format!(r"{}:\{}", letter.to_ascii_uppercase(), tail.replace('/', "\\")))
+}
+
 #[cfg(windows)]
 fn resolve_windows_path(target: &str, cwd: Option<&str>) -> String {
+    let mapped = posix_drive_path(target);
+    let target = mapped.as_deref().unwrap_or(target);
     let target_path = Path::new(target);
     let has_prefix = matches!(target_path.components().next(), Some(Component::Prefix(_)));
     if target_path.has_root() && has_prefix {
@@ -1425,6 +1446,37 @@ mod tests {
 
     fn home() -> String {
         std::env::home_dir().unwrap().to_string_lossy().into_owned()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_posix_drive_spelling_resolves_to_a_windows_drive_path() {
+        assert_eq!(super::resolve_windows_path("/c/x", Some(r"D:\base")), "C:/x");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_non_drive_posix_spellings_are_not_drive_mapped() {
+        assert_eq!(super::resolve_windows_path("/cc/x", Some(r"D:\base")), "D:/cc/x");
+        assert_eq!(super::resolve_windows_path("/c", Some(r"D:\base")), "D:/c");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_posix_drive_claude_settings_paths_are_denied() {
+        let real_home = real_path(&home());
+        let (drive, home_tail) = real_home.split_once(':').unwrap();
+        let drive = drive.to_ascii_lowercase();
+        let home_tail = home_tail.trim_start_matches('/');
+        for posix_home in [
+            format!("/{drive}/{home_tail}"),
+            format!("/cygdrive/{drive}/{home_tail}"),
+            format!("/mnt/{drive}/{home_tail}"),
+        ] {
+            let command = format!("cat {posix_home}/.claude/settings.json");
+            let decision = decide_permission(&execute_request(&command), &ctx());
+            assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        }
     }
 
     #[cfg(windows)]
@@ -2240,6 +2292,24 @@ mod tests {
         let decision = decide_permission(&execute_request(&command), &ctx());
         assert_eq!(decision.outcome, PermissionOutcome::Deny);
         assert_eq!(decision.severity, Some(BlockSeverity::Hard));
+    }
+
+    #[test]
+    fn a_userprofile_claude_settings_path_is_denied() {
+        let decision = decide_permission(
+            &execute_request("cat $USERPROFILE/.claude/settings.json"),
+            &ctx(),
+        );
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+    }
+
+    #[test]
+    fn an_expanded_userprofile_claude_settings_path_is_denied() {
+        let decision = decide_permission(
+            &execute_request("cat ${USERPROFILE}/.claude/settings.json"),
+            &ctx(),
+        );
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
     }
 
     #[test]
