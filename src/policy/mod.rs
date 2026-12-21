@@ -192,7 +192,7 @@ fn decide_permission_inner(req: &PermissionRequest, ctx: &PolicyContext<'_>) -> 
     if matches!(req.kind, PermissionKind::Edit | PermissionKind::Execute) {
         let config_dirs = claude_config_dirs();
         let mut tokens = req.paths.clone().unwrap_or_default();
-        tokens.extend(candidate_tokens(req.command.as_deref().unwrap_or("")));
+        tokens.extend(protected_scan_tokens(req.command.as_deref().unwrap_or("")));
         let hits: Vec<(String, Vec<ProtectedKind>)> = tokens
             .into_iter()
             .filter_map(|token| {
@@ -812,7 +812,7 @@ pub fn severity_of(subject: &str) -> BlockSeverity {
         })
         || {
             let config_dirs = claude_config_dirs();
-            candidate_tokens(subject).iter().any(|token| {
+            protected_scan_tokens(subject).iter().any(|token| {
                 protected_kind_in(token, None, &config_dirs) == Some(ProtectedKind::GitHooks)
             })
         };
@@ -828,12 +828,43 @@ fn candidate_tokens(command: &str) -> Vec<String> {
     tokens.extend(
         split_on_separator_run(command, is_word_separator)
             .iter()
-            .map(|word| shell_joined_word(word)),
+            .map(|word| shell_joined_word_with(word, cfg!(windows))),
     );
+    let mut suffixes = Vec::new();
+    for token in &tokens {
+        for (index, _) in token.match_indices('=') {
+            let suffix = &token[index + 1..];
+            if !suffix.is_empty() {
+                suffixes.push(suffix.to_owned());
+            }
+        }
+    }
+    tokens.extend(suffixes);
     tokens
 }
 
 fn shell_joined_word(word: &str) -> String {
+    shell_joined_word_with(word, false)
+}
+
+// Git Bash on Windows treats `\` as an escape, so the protected-path scan checks both
+// the literal Windows spelling and the stripped spelling the shell would pass.
+fn protected_scan_tokens(command: &str) -> Vec<String> {
+    let tokens = candidate_tokens(command);
+    if !cfg!(windows) {
+        return tokens;
+    }
+    let mut all = tokens.clone();
+    for token in tokens {
+        let stripped = shell_joined_word(&token);
+        if !all.contains(&stripped) {
+            all.push(stripped);
+        }
+    }
+    all
+}
+
+fn shell_joined_word_with(word: &str, keep_backslashes: bool) -> String {
     let characters: Vec<char> = word.chars().collect();
     let mut joined = String::new();
     for index in 0..characters.len() {
@@ -844,7 +875,7 @@ fn shell_joined_word(word: &str) -> String {
         {
             continue;
         }
-        if matches!(character, '\'' | '"' | '\\') {
+        if matches!(character, '\'' | '"') || (character == '\\' && !keep_backslashes) {
             continue;
         }
         joined.push(character);
@@ -1194,21 +1225,17 @@ fn resolve_windows_path(target: &str, cwd: Option<&str>) -> String {
         resolved.push(target);
         return normalize_path(&resolved.to_string_lossy());
     }
-    // A drive-relative target (`C:..\x`) is joined with its prefix as an inert segment of its
-    // own, so the `..`s fold inside the base hierarchy instead of escaping into per-drive
-    // ambient state. Without the separator the prefix would glue onto the first component.
+    if matches!(target_path.components().next(), Some(Component::Prefix(_))) {
+        // A drive-relative target (`C:..\x`) resolves against per-drive ambient state the
+        // policy cannot see, so it is never joined onto the base: returned verbatim, its
+        // comparison key can never alias an in-workspace path.
+        return target.to_owned();
+    }
     let base = match cwd {
         Some(base) => resolve_windows_path(base, None),
         None => normalize_path(&std::env::current_dir().unwrap_or_default().to_string_lossy()),
     };
-    let target_text = match target_path.components().next() {
-        Some(Component::Prefix(prefix)) => {
-            let rest = &target[prefix.as_os_str().len()..];
-            format!("{}/{rest}", prefix.as_os_str().to_string_lossy())
-        }
-        _ => target.to_owned(),
-    };
-    normalize_path(&format!("{base}/{target_text}"))
+    normalize_path(&format!("{base}/{target}"))
 }
 
 pub fn canonical_path_key(cwd: &str, target: &str) -> String {
@@ -1409,6 +1436,49 @@ mod tests {
         let decision = decide_permission(&request, &ctx());
         assert_eq!(decision.outcome, PermissionOutcome::Deny);
         assert!(decision.reason.contains("C:foo"), "{}", decision.reason);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_relative_path_after_an_equals_sign_is_denied() {
+        let request = execute_request(r"x --out=C:..\.git\hooks\post-commit");
+        let decision = decide_permission(&request, &ctx());
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        assert!(
+            decision.reason.contains(r"C:..\.git\hooks\post-commit"),
+            "{}",
+            decision.reason
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_msbuild_property_drive_relative_path_is_denied() {
+        let request = execute_request(r"msbuild /p:OutDir=C:..\..\.claude\");
+        let decision = decide_permission(&request, &ctx());
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        assert!(
+            decision.reason.contains(r"C:..\..\.claude\"),
+            "{}",
+            decision.reason
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_backslash_escaped_claude_settings_is_a_soft_deny_in_a_lane_without_a_write_sandbox(
+    ) {
+        let decision = sandboxed_exec("cat ~/.cl\\aude/settings.json", false);
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        assert_eq!(decision.severity, Some(BlockSeverity::Soft));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_backslash_escaped_git_hooks_is_a_hard_deny() {
+        let decision = sandboxed_exec("cat .git/ho\\oks/pre-commit", false);
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        assert_eq!(decision.severity, Some(BlockSeverity::Hard));
     }
 
     struct TempDir(PathBuf);
@@ -2336,5 +2406,36 @@ mod tests {
         let decision = decide_permission(&request, &context);
         assert_eq!(decision.outcome, PermissionOutcome::Deny);
         assert_eq!(decision.severity, Some(BlockSeverity::Hard));
+    }
+
+    #[test]
+    fn a_joined_word_keeps_backslashes_in_windows_mode() {
+        assert_eq!(
+            super::shell_joined_word_with("C:\\Users\\runneradmin\\.claude\\settings.json", true),
+            "C:\\Users\\runneradmin\\.claude\\settings.json"
+        );
+    }
+
+    #[test]
+    fn a_joined_word_strips_backslashes_in_unix_mode() {
+        assert_eq!(super::shell_joined_word_with(".e\\nv", false), ".env");
+    }
+
+    #[test]
+    fn a_joined_word_strips_quotes_in_both_modes() {
+        assert_eq!(super::shell_joined_word_with("\"C\":x", true), "C:x");
+        assert_eq!(super::shell_joined_word_with("\"C\":x", false), "C:x");
+    }
+
+    #[test]
+    fn candidate_tokens_include_every_suffix_after_an_equals_sign() {
+        let tokens = super::candidate_tokens(r"x --out=C:..\.git\hooks\post-commit");
+        assert!(
+            tokens.iter().any(|token| token == r"C:..\.git\hooks\post-commit"),
+            "{tokens:?}"
+        );
+        let tokens = super::candidate_tokens("msbuild /p:OutDir=target=dir");
+        assert!(tokens.iter().any(|token| token == "target=dir"), "{tokens:?}");
+        assert!(tokens.iter().any(|token| token == "dir"), "{tokens:?}");
     }
 }

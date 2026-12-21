@@ -255,7 +255,9 @@ fn stray_edit_path(update: &Value, cwd: &str, approved_patch_paths: &[String]) -
                 "{id} (edit: a file_change carried no path to check against this turn's approved patches)"
             ));
         };
-        if !approved.contains(&canonical_path_key(cwd, target_text)) {
+        if crate::policy::is_drive_relative(target_text)
+            || !approved.contains(&canonical_path_key(cwd, target_text))
+        {
             return Some(format!(
                 "{id} (edit: {target_text} is outside this turn's approved apply_patch paths)"
             ));
@@ -617,6 +619,22 @@ mod tests {
         assert_eq!(
             turn.ungated(&edit_update("item_1", &["a.rs", "/w/a.rs"])),
             None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_relative_file_change_closes_the_lane_even_when_it_could_fold_into_an_approved_path() {
+        let record = record();
+        let mut turn = open_turn(&record);
+        approve_patch(&record, &["repo\\a.txt"]);
+
+        assert_eq!(
+            turn.ungated(&edit_update("item_1", &["C:..\\repo\\a.txt"])),
+            Some(
+                "item_1 (edit: C:..\\repo\\a.txt is outside this turn's approved apply_patch paths)"
+                    .to_owned()
+            )
         );
     }
 
