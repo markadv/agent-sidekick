@@ -44,6 +44,7 @@ impl Contract {
             roles_path: None,
             events_path: Some(at("events.jsonl")),
             socket_path: at("sidekick.sock"),
+            verdict_ledger: false,
         };
         let pool = create_real_pool(&config, adapters, "run /mcp and reconnect agent-sidekick", None);
         Contract { dir, pool }

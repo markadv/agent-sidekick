@@ -17,6 +17,7 @@ use crate::types::{PermissionDecision, PermissionKind, PermissionOutcome, Permis
 struct TestConnection {
     client: Arc<AcpClient>,
     updates: Arc<Mutex<Vec<Value>>>,
+    #[cfg(unix)]
     child_id: Option<u32>,
 }
 
@@ -48,6 +49,7 @@ async fn connect(
     let update_sink = Arc::clone(&updates);
     let on_update: OnUpdate = Arc::new(move |update| update_sink.lock().unwrap().push(update));
     let child = spawn_fake(&[]);
+    #[cfg(unix)]
     let child_id = child.id();
     let decide = decide.unwrap_or_else(|| {
         let decide: AcpDecide = Arc::new(|_| approve());
@@ -63,7 +65,12 @@ async fn connect(
     })
     .await
     .expect("acp connects");
-    TestConnection { client, updates, child_id }
+    TestConnection {
+        client,
+        updates,
+        #[cfg(unix)]
+        child_id,
+    }
 }
 
 async fn new_session(connection: &TestConnection, cwd: &str) -> String {

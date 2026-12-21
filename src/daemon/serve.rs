@@ -1,7 +1,9 @@
 //! `serve`: binds the socket, runs the pool, one MCP server per hello connection, answers
 //! control requests, drains and exits.
 
-use std::fs::{self, OpenOptions, TryLockError};
+#[cfg(unix)]
+use std::fs;
+use std::fs::{OpenOptions, TryLockError};
 #[cfg(unix)]
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -9,7 +11,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use interprocess::local_socket::tokio::prelude::*;
-use interprocess::local_socket::ListenerOptions;
 use rmcp::ServiceExt;
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -18,8 +19,8 @@ use tokio_util::sync::CancellationToken;
 use crate::config::roles::Roles;
 use crate::daemon::control::current_rss_bytes;
 use crate::daemon::{
-    dial, is_newer, lock_path, parse_first_line, prepare_socket_dir, socket_name, ControlRequest,
-    FirstLine, StatusReport, VERSION,
+    dial, is_newer, listen, lock_path, parse_first_line, prepare_socket_dir, socket_name,
+    ControlRequest, FirstLine, StatusReport, VERSION,
 };
 use crate::pool::Pool;
 use crate::runtime::{load_runtime, load_sidekick_config};
@@ -29,7 +30,7 @@ use crate::watch::{unknown_run_line, WatchMsg};
 struct ServeState {
     pool: Pool,
     roles: Arc<Roles>,
-    owed: Owed,
+    owed: Option<Owed>,
     default_timeout_ms: u64,
     idle_exit_ms: u64,
     started: Instant,
@@ -186,7 +187,7 @@ pub fn run_serve() -> i32 {
     // The tokio listener registers with the reactor, so it is made inside the runtime.
     let created = {
         let _enter = executor.enter();
-        ListenerOptions::new().name(name).create_tokio()
+        listen(name)
     };
     let listener = match created {
         Ok(listener) => listener,
@@ -231,6 +232,7 @@ pub fn run_serve() -> i32 {
     executor.block_on(async move {
         let accept_stop = state.stop.child_token();
         let monitor_state = Arc::clone(&state);
+        #[cfg(unix)]
         let monitor_socket = socket.clone();
         let monitor_accept_stop = accept_stop.clone();
         let monitor = tokio::spawn(async move {
@@ -329,7 +331,7 @@ pub fn run_serve() -> i32 {
                                             state.default_timeout_ms,
                                             cwd,
                                             Some(Arc::clone(&state.roles)),
-                                            Some(Arc::clone(&state.owed)),
+                                            state.owed.as_ref().map(Arc::clone),
                                         );
                                         let served = match tools.serve((reader, send_half)).await {
                                             Ok(served) => served,

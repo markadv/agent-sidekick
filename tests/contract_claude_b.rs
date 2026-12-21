@@ -111,6 +111,8 @@ async fn cancel_kills_the_turns_whole_process_group() {
     sidekick.close().await;
 }
 
+// Windows ends the turn's whole job object, so the late .gc-done writer never runs.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancelled_turns_late_close_never_reaches_the_next_turns_blocked_list() {
     let sidekick = Sidekick::start(json!([fake_claude_entry("claude", &[], None)])).await;

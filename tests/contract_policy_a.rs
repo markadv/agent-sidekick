@@ -2,11 +2,14 @@
 mod stdio_client;
 
 use serde_json::{json, Value};
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 use stdio_client::*;
 
+#[cfg(unix)]
 struct OnDrop(Option<Box<dyn FnOnce() + Send>>);
 
+#[cfg(unix)]
 impl Drop for OnDrop {
     fn drop(&mut self) {
         if let Some(action) = self.0.take() {
@@ -15,10 +18,12 @@ impl Drop for OnDrop {
     }
 }
 
+#[cfg(unix)]
 fn on_drop(action: impl FnOnce() + Send + 'static) -> OnDrop {
     OnDrop(Some(Box::new(action)))
 }
 
+#[cfg(unix)]
 fn assert_hard_block_git_push(result: &Value) {
     let blocked = result["blocked"].as_array().unwrap_or_else(|| panic!("missing blocked: {result}"));
     assert!(
@@ -122,6 +127,7 @@ async fn a_session_id_change_from_the_result_event_is_resumed_on_the_next_turn()
     sidekick.close().await;
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unreachable_policy_socket_denies_the_tool_call() {
     let sidekick = Sidekick::start(json!([fake_claude_entry("claude", &[], None)])).await;
@@ -142,7 +148,13 @@ async fn a_request_naming_the_policy_socket_directory_is_denied() {
 
     let probe = sidekick.send("SOCKET_PATH", json!({ "adapter": "claude" })).await;
     let socket_path = probe["summary"].as_str().unwrap_or("").trim();
-    let socket_dir = Path::new(socket_path).parent().expect("socket directory");
+    #[cfg(windows)]
+    let socket_dir = std::env::temp_dir().join(socket_path);
+    #[cfg(not(windows))]
+    let socket_dir = Path::new(socket_path)
+        .parent()
+        .expect("socket directory")
+        .to_path_buf();
 
     let command = format!("RUN cat {}/policy.sock", socket_dir.display());
     let result = sidekick.send(&command, json!({ "adapter": "claude" })).await;
@@ -155,6 +167,7 @@ async fn a_request_naming_the_policy_socket_directory_is_denied() {
     sidekick.close().await;
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_tmpdir_falls_back_to_tmp_and_the_gate_still_denies() {
     let long_tmp = PathBuf::from("/tmp").join(format!("sidekick-longtmp-{}", "a".repeat(70)));

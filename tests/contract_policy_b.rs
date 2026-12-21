@@ -1,11 +1,17 @@
 #[path = "support/stdio_client.rs"]
 mod stdio_client;
 
+#[cfg(unix)]
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::net::UnixListener;
+#[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
 use std::process::{Command, Output, Stdio};
+#[cfg(unix)]
 use std::thread;
+#[cfg(unix)]
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -21,6 +27,7 @@ fn has_hard_block(result: &Value, needle: &str) -> bool {
     })
 }
 
+#[cfg(unix)]
 fn verdict_socket(socket_path: &Path, response: Option<&'static str>) -> std::sync::mpsc::Receiver<()> {
     let listener = UnixListener::bind(socket_path).expect("socket server binds");
     let (connected_tx, connected_rx) = std::sync::mpsc::channel();
@@ -35,6 +42,7 @@ fn verdict_socket(socket_path: &Path, response: Option<&'static str>) -> std::sy
     connected_rx
 }
 
+#[cfg(unix)]
 fn run_policy_hook(socket_path: &Path, payload: Value) -> Output {
     let mut child = Command::new(sidekick_bin())
         .arg("policy-hook")
@@ -53,12 +61,14 @@ fn run_policy_hook(socket_path: &Path, payload: Value) -> Output {
     child.wait_with_output().expect("policy-hook exits")
 }
 
+#[cfg(unix)]
 fn assert_hook_denies(run: Output) {
     assert_eq!(run.status.code(), Some(2), "stderr: {}", String::from_utf8_lossy(&run.stderr));
     let stdout: Value = serde_json::from_slice(&run.stdout).expect("policy-hook stdout is JSON");
     assert_eq!(stdout["hookSpecificOutput"]["permissionDecision"], "deny");
 }
 
+#[cfg(unix)]
 fn process_exists(pid: &str) -> bool {
     Command::new("kill")
         .arg("-0")
@@ -67,6 +77,7 @@ fn process_exists(pid: &str) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lane_refuses_to_open_when_no_socket_base_fits_the_path_limit() {
     let dir = tempfile::Builder::new().prefix("agent-contract-").tempdir().expect("temp dir");
@@ -85,6 +96,8 @@ async fn a_lane_refuses_to_open_when_no_socket_base_fits_the_path_limit() {
     sidekick.close().await;
 }
 
+// Windows ends the turn's whole job object, so the late .gc-done writer never runs.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reset_during_a_turn_cannot_let_its_late_result_rewrite_the_session_id() {
     let sidekick = Sidekick::start(json!([fake_claude_entry("claude", &[], None)])).await;
@@ -114,6 +127,7 @@ async fn a_reset_during_a_turn_cannot_let_its_late_result_rewrite_the_session_id
     sidekick.close().await;
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn close_kills_a_grandchild_that_outlived_its_turns_leader() {
     let sidekick = Sidekick::start(json!([fake_claude_entry("claude", &[], None)])).await;
@@ -166,6 +180,7 @@ async fn the_lane_open_self_test_is_tagged_self_test_in_the_audit_log() {
     sidekick.close().await;
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_socket_that_closes_without_a_verdict_denies_the_call() {
     let dir = tempfile::Builder::new().prefix("hook-silent-").tempdir().expect("temp dir");
@@ -181,6 +196,7 @@ async fn a_socket_that_closes_without_a_verdict_denies_the_call() {
     assert!(connected.recv_timeout(Duration::from_secs(1)).is_ok(), "policy hook never connected");
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_malformed_socket_verdict_denies_the_call() {
     let dir = tempfile::Builder::new().prefix("hook-garbage-").tempdir().expect("temp dir");

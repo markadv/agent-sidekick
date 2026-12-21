@@ -1,4 +1,4 @@
-use std::path::{Component, Path};
+use crate::policy::{is_absolute_path, is_drive_relative, resolve_path_from};
 
 pub fn apply_patch_paths(patch: &str) -> Vec<String> {
     let mut paths = Vec::new();
@@ -41,66 +41,18 @@ pub fn apply_patch_paths(patch: &str) -> Vec<String> {
 
 pub fn resolved_patch_paths(patch: &str, cwd: Option<&str>) -> Vec<String> {
     let paths = apply_patch_paths(patch);
-    if cwd.is_none() && paths.iter().any(|target| !target.starts_with('/')) {
+    if paths.iter().any(|target| is_drive_relative(target))
+        || (cwd.is_none() && paths.iter().any(|target| !is_absolute_path(target)))
+    {
         return Vec::new();
     }
     paths
         .into_iter()
         .map(|target| match cwd {
             None => target,
-            Some(base) => resolve_posix(base, &target),
+            Some(base) => resolve_path_from(base, &target),
         })
         .collect()
-}
-
-fn resolve_posix(cwd: &str, target: &str) -> String {
-    let mut resolved_path = String::new();
-    let mut resolved_absolute = false;
-    for piece in [target, cwd] {
-        if piece.is_empty() {
-            continue;
-        }
-        resolved_path = format!("{piece}/{resolved_path}");
-        if piece.starts_with('/') {
-            resolved_absolute = true;
-            break;
-        }
-    }
-    if !resolved_absolute {
-        if let Ok(current) = std::env::current_dir() {
-            let current = current.to_string_lossy();
-            if !current.is_empty() {
-                resolved_path = format!("{current}/{resolved_path}");
-                resolved_absolute = current.starts_with('/');
-            }
-        }
-    }
-
-    let mut segments: Vec<String> = Vec::new();
-    for component in Path::new(&resolved_path).components() {
-        match component {
-            Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
-            Component::Normal(segment) => segments.push(segment.to_string_lossy().into_owned()),
-            Component::ParentDir => {
-                if segments
-                    .last()
-                    .is_some_and(|segment| segment.as_str() != "..")
-                {
-                    segments.pop();
-                } else if !resolved_absolute {
-                    segments.push("..".to_owned());
-                }
-            }
-        }
-    }
-    let normalized = segments.join("/");
-    if resolved_absolute {
-        format!("/{normalized}")
-    } else if normalized.is_empty() {
-        ".".to_owned()
-    } else {
-        normalized
-    }
 }
 
 #[cfg(test)]
@@ -113,28 +65,50 @@ mod tests {
 
     #[test]
     fn an_apply_patch_approved_twice_and_a_file_change_on_its_path_keeps_the_lane() {
+        #[cfg(not(windows))]
+        let (root, expected) = ("/repo", "/repo/a.txt");
+        #[cfg(windows)]
+        let (root, expected) = (r"C:\repo", "C:/repo/a.txt");
         let patch = add_file_patch("a.txt");
         assert_eq!(apply_patch_paths(&patch), vec![String::from("a.txt")]);
         assert_eq!(
-            resolved_patch_paths(&patch, Some("/repo")),
-            vec![String::from("/repo/a.txt")]
+            resolved_patch_paths(&patch, Some(root)),
+            vec![String::from(expected)]
         );
     }
 
     #[test]
     fn a_file_change_on_a_path_no_apply_patch_approved_closes_the_lane_naming_it() {
-        let approved = resolved_patch_paths(&add_file_patch("a.txt"), Some("/repo"));
-        let changed = resolved_patch_paths(&add_file_patch("b.txt"), Some("/repo"));
-        assert_eq!(approved, vec![String::from("/repo/a.txt")]);
-        assert_eq!(changed, vec![String::from("/repo/b.txt")]);
+        #[cfg(not(windows))]
+        let root = "/repo";
+        #[cfg(windows)]
+        let root = r"C:\repo";
+        #[cfg(not(windows))]
+        let (expected_a, expected_b) = ("/repo/a.txt", "/repo/b.txt");
+        #[cfg(windows)]
+        let (expected_a, expected_b) = ("C:/repo/a.txt", "C:/repo/b.txt");
+        let approved = resolved_patch_paths(&add_file_patch("a.txt"), Some(root));
+        let changed = resolved_patch_paths(&add_file_patch("b.txt"), Some(root));
+        assert_eq!(approved, vec![String::from(expected_a)]);
+        assert_eq!(changed, vec![String::from(expected_b)]);
     }
 
     #[test]
     fn a_relative_and_an_absolute_spelling_of_the_approved_path_both_keep_the_lane() {
-        let relative = resolved_patch_paths(&add_file_patch("a.txt"), Some("/repo"));
-        let absolute =
-            resolved_patch_paths(&add_file_patch("//repo/./sub/../a.txt"), Some("/elsewhere"));
-        assert_eq!(relative, vec![String::from("/repo/a.txt")]);
-        assert_eq!(absolute, vec![String::from("/repo/a.txt")]);
+        #[cfg(not(windows))]
+        let (root, absolute_spelling, expected) = ("/repo", "//repo/./sub/../a.txt", "/repo/a.txt");
+        #[cfg(windows)]
+        let (root, absolute_spelling, expected) = (
+            r"C:\repo",
+            r"C:\repo\.\sub\..\a.txt",
+            "C:/repo/a.txt",
+        );
+        let relative = resolved_patch_paths(&add_file_patch("a.txt"), Some(root));
+        let absolute = resolved_patch_paths(
+            &add_file_patch(absolute_spelling),
+            Some("/elsewhere"),
+        );
+        assert_eq!(relative, vec![String::from(expected)]);
+        assert_eq!(absolute, vec![String::from(expected)]);
     }
 }

@@ -30,6 +30,7 @@ pub struct SidekickConfig {
     pub roles_path: Option<PathBuf>,
     pub events_path: Option<PathBuf>,
     pub socket_path: PathBuf,
+    pub verdict_ledger: bool,
 }
 
 pub fn load_config(
@@ -107,6 +108,7 @@ pub fn load_config(
         Some(path) => path,
         None => default_socket_path(&state_dir, env)?,
     };
+    let verdict_ledger = read_bool(&file, "verdict_ledger", &resolved_path)?.unwrap_or(false);
 
     Ok(SidekickConfig {
         rules_file,
@@ -121,6 +123,7 @@ pub fn load_config(
         roles_path,
         events_path,
         socket_path,
+        verdict_ledger,
     })
 }
 
@@ -186,6 +189,24 @@ fn read_number(
         Some(number) => Ok(Some(number)),
         None => Err(format!(
             "config at {}: \"{}\" must be a finite number",
+            resolved_path.display(),
+            key
+        )),
+    }
+}
+
+fn read_bool(
+    file: &Map<String, Value>,
+    key: &str,
+    resolved_path: &Path,
+) -> Result<Option<bool>, String> {
+    let Some(value) = file.get(key) else {
+        return Ok(None);
+    };
+    match value.as_bool() {
+        Some(boolean) => Ok(Some(boolean)),
+        None => Err(format!(
+            "config at {}: \"{}\" must be true or false",
             resolved_path.display(),
             key
         )),
@@ -731,5 +752,25 @@ mod tests {
                 .socket_path,
             PathBuf::from("/e/sock")
         );
+    }
+
+    #[test]
+    fn verdict_ledger_is_off_without_the_key_and_on_with_true() {
+        let dir = tempfile::tempdir().unwrap();
+        let off = dir.path().join("off.json");
+        std::fs::write(&off, "{}").unwrap();
+        assert!(!load_config(&off, &env(&[])).unwrap().verdict_ledger);
+        let on = dir.path().join("on.json");
+        std::fs::write(&on, r#"{"verdict_ledger": true}"#).unwrap();
+        assert!(load_config(&on, &env(&[])).unwrap().verdict_ledger);
+    }
+
+    #[test]
+    fn verdict_ledger_rejects_a_non_boolean() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("bad.json");
+        std::fs::write(&file, r#"{"verdict_ledger": "yes"}"#).unwrap();
+        let error = load_config(&file, &env(&[])).unwrap_err();
+        assert!(error.contains("\"verdict_ledger\" must be true or false"), "{error}");
     }
 }

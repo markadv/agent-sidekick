@@ -277,6 +277,57 @@ async fn agent_send_agent_wait_and_agent_status_results_carry_verdict_owed_when_
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn verdict_ledger_controls_the_verdict_owed_surface() {
+    let agent_send_description = |tools: &Tools| {
+        let encoded: Vec<Value> = tools
+            .definitions()
+            .iter()
+            .map(|tool| serde_json::to_value(tool).expect("tool definition serializes"))
+            .collect();
+        let agent_send = encoded
+            .iter()
+            .find(|tool| tool["name"].as_str() == Some("agent_send"))
+            .expect("agent_send is registered");
+        agent_send["description"]
+            .as_str()
+            .expect("agent_send has a description")
+            .to_owned()
+    };
+
+    let off_harness = harness();
+    let off_pool = Pool::new(off_harness.deps);
+    let off_tools = Tools::new(
+        off_pool.for_owner(LOCAL_OWNER),
+        240_000,
+        Some("/repo".to_owned()),
+        None,
+        None,
+    );
+    let sent_result = call_json(&off_tools, "agent_send", json!({ "prompt": "p" })).await;
+    let sent = result_json(&sent_result);
+    assert_eq!(sent["status"], json!("done"));
+    assert!(
+        !sent
+            .as_object()
+            .expect("send result is an object")
+            .contains_key("verdict_owed")
+    );
+    assert!(!agent_send_description(&off_tools).contains("verdict_owed"));
+
+    let on_harness = harness();
+    let on_pool = Pool::new(on_harness.deps);
+    let owed: Owed = Arc::new(Vec::new);
+    let on_tools = Tools::new(
+        on_pool.for_owner(LOCAL_OWNER),
+        240_000,
+        Some("/repo".to_owned()),
+        None,
+        Some(owed),
+    );
+    assert!(agent_send_description(&on_tools).contains("verdict_owed"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn no_owed_lanes_means_no_verdict_owed_key() {
     let harness = harness();
     let pool = Pool::new(harness.deps);

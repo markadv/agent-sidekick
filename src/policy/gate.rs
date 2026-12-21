@@ -1,4 +1,5 @@
 use crate::cli::claude_tools::claude_permission_request;
+use crate::daemon::listen;
 use crate::types::{
     BlockSeverity, PermissionDecision, PermissionOutcome, PermissionRequest,
     PermissionTool,
@@ -9,10 +10,7 @@ use indexmap::IndexSet;
 use interprocess::local_socket::GenericFilePath;
 #[cfg(windows)]
 use interprocess::local_socket::GenericNamespaced;
-use interprocess::local_socket::{
-    tokio::{prelude::*, Stream},
-    ListenerOptions,
-};
+use interprocess::local_socket::tokio::{prelude::*, Stream};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::fs;
@@ -29,6 +27,7 @@ use tokio::task::JoinHandle;
 const POLICY_DIR_PREFIX: &str = "agent-sidekick-policy-";
 const SOCKET_BASENAME: &str = "policy.sock";
 const SOCKET_PATH_MAX_BYTES: usize = 100;
+const POLICY_REQUEST_MAX_BYTES: u32 = 1024 * 1024;
 const HOOK_TIMEOUT: Duration = Duration::from_millis(10_000);
 
 pub type GateDecide = Arc<dyn Fn(&PermissionRequest, &GateCtx) -> PermissionDecision + Send + Sync>;
@@ -107,7 +106,9 @@ fn socket_dir_bases() -> Vec<String> {
     if let Ok(override_base) = std::env::var("AGENT_SIDEKICK_POLICY_DIR") {
         return vec![override_base];
     }
-    let mut bases = vec![std::env::temp_dir().to_string_lossy().into_owned()];
+    let bases = vec![std::env::temp_dir().to_string_lossy().into_owned()];
+    #[cfg(not(windows))]
+    let mut bases = bases;
     #[cfg(not(windows))]
     bases.push("/tmp".to_owned());
     bases
@@ -204,7 +205,7 @@ pub async fn start_policy_gate(decide: GateDecide) -> Result<PolicyGate, String>
             return Err(error_message(err));
         }
     };
-    let listener = match ListenerOptions::new().name(name).create_tokio() {
+    let listener = match listen(name) {
         Ok(listener) => listener,
         Err(err) => {
             let _ = fs::remove_dir_all(&dir);
@@ -261,7 +262,7 @@ struct PendingUpdate {
     denial: Option<GateDenial>,
 }
 
-// The hook sends its stdin verbatim; the reply is always one verdict line —
+// The hook frames its stdin; the reply is always one verdict line —
 // the hook approves only on an explicit "allow", so a sidekick that dies
 // mid-flight can never fail open. Malformed input fails closed the same way.
 async fn answer_policy(
@@ -270,11 +271,23 @@ async fn answer_policy(
     dir: String,
     record: Arc<Mutex<GateRecord>>,
 ) {
-    let mut input_bytes = Vec::new();
+    let mut length_bytes = [0; 4];
     let mut reader = &stream;
-    if reader.read_to_end(&mut input_bytes).await.is_err() {
+    if reader.read_exact(&mut length_bytes).await.is_err() {
         return;
     }
+    let length = u32::from_be_bytes(length_bytes);
+    let input = if length > POLICY_REQUEST_MAX_BYTES {
+        Err(format!(
+            "policy request length {length} exceeds the {POLICY_REQUEST_MAX_BYTES}-byte limit"
+        ))
+    } else {
+        let mut input_bytes = vec![0; length as usize];
+        if reader.read_exact(&mut input_bytes).await.is_err() {
+            return;
+        }
+        Ok(input_bytes)
+    };
     let failed = |message: String| {
         let reason = format!("policy gate failed: {message}");
         (
@@ -282,8 +295,11 @@ async fn answer_policy(
             PendingUpdate::default(),
         )
     };
-    let (reply, update) = match serde_json::from_slice::<Value>(&input_bytes) {
-        Err(err) => failed(error_message(err)),
+    let input = input.and_then(|input_bytes| {
+        serde_json::from_slice::<Value>(&input_bytes).map_err(error_message)
+    });
+    let (reply, update) = match input {
+        Err(message) => failed(message),
         Ok(input) => {
             let tool_name = input
                 .get("tool_name")
@@ -462,9 +478,13 @@ async fn run_hook_command(command: &str, gate: &PolicyGate, cwd: &str, payload: 
     let (shell, flag) = ("sh", "-c");
     #[cfg(windows)]
     let (shell, flag) = ("cmd", "/C");
-    let spawned = Command::new(shell)
-        .arg(flag)
-        .arg(command)
+    let mut child_command = Command::new(shell);
+    child_command.arg(flag);
+    #[cfg(not(windows))]
+    child_command.arg(command);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::raw_arg(child_command.as_std_mut(), command);
+    let spawned = child_command
         .current_dir(cwd)
         .env("SIDEKICK_POLICY_SOCKET", &gate.socket_path)
         .stdin(Stdio::piped())
@@ -555,6 +575,10 @@ pub fn hook_settings(command: &str) -> String {
     })
     .to_string()
 }
+
+#[cfg(all(test, windows))]
+#[path = "../../tests/support/pipe_access.rs"]
+mod pipe_access;
 
 #[cfg(test)]
 mod tests {
@@ -657,25 +681,15 @@ mod tests {
         let name = socket_path
             .to_ns_name::<GenericNamespaced>()
             .expect("socket path converts");
-        let mut stream = LocalSocketStream::connect(name)
+        let stream = LocalSocketStream::connect(name)
             .await
             .expect("client connects to the policy socket");
         let mut writer = &stream;
+        writer
+            .write_all(&(payload.len() as u32).to_be_bytes())
+            .await
+            .expect("length prefix writes");
         writer.write_all(payload).await.expect("payload writes");
-        #[cfg(windows)]
-        writer.shutdown().await.expect("write half shuts down");
-        #[cfg(unix)]
-        {
-            match &mut stream {
-                LocalSocketStream::UdSocket(socket) => socket
-                    .inner_mut()
-                    .shutdown()
-                    .await
-                    .expect("write half shuts down"),
-                #[allow(unreachable_patterns)]
-                _ => unreachable!(),
-            }
-        }
         let mut reply = Vec::new();
         let mut reader = &stream;
         reader
@@ -691,6 +705,65 @@ mod tests {
             &serde_json::to_vec(&payload).expect("payload serializes"),
         )
         .await
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_policy_pipe_admits_only_the_first_instance_and_the_current_user() {
+        let _guard = env_guard().await;
+        let gate = open_gate().await;
+        super::pipe_access::assert_pipe_admits_only_current_user(&gate.socket_path);
+        gate.close();
+    }
+
+    #[tokio::test]
+    async fn a_length_prefixed_request_gets_a_reply_without_closing_the_write_side() {
+        let _guard = env_guard().await;
+        let gate = open_gate().await;
+        let payload = serde_json::to_vec(&json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": "ls" },
+        }))
+        .expect("payload serializes");
+        #[cfg(not(windows))]
+        let name = gate
+            .socket_path
+            .as_str()
+            .to_fs_name::<GenericFilePath>()
+            .expect("socket path converts");
+        #[cfg(windows)]
+        let name = gate
+            .socket_path
+            .as_str()
+            .to_ns_name::<GenericNamespaced>()
+            .expect("socket path converts");
+        let stream = LocalSocketStream::connect(name)
+            .await
+            .expect("client connects to the policy socket");
+        let mut writer = &stream;
+        writer
+            .write_all(&(payload.len() as u32).to_be_bytes())
+            .await
+            .expect("length prefix writes");
+        writer.write_all(&payload).await.expect("payload writes");
+        let mut reader = &stream;
+        let mut reply = Vec::new();
+        let read = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            reader.read_to_end(&mut reply),
+        )
+        .await;
+        gate.close();
+        let read = read.expect("reply arrives without the client closing its write side");
+        read.expect("reply reads to EOF");
+        let verdict: Value = serde_json::from_slice(&reply).expect("verdict parses");
+        assert_eq!(
+            verdict
+                .get("hookSpecificOutput")
+                .and_then(|hook| hook.get("permissionDecision"))
+                .and_then(Value::as_str),
+            Some("allow")
+        );
     }
 
     #[tokio::test]
@@ -781,6 +854,36 @@ mod tests {
         assert_eq!(decision.outcome, PermissionOutcome::Deny);
         assert_eq!(decision.severity, Some(BlockSeverity::Soft));
         assert!(decision.reason.contains(".claude/settings.json"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_patch_path_that_reaches_git_hooks_through_a_symlink_is_denied_without_a_cwd() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-sidekick-gate-symlink-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git/x")).expect("git dir");
+        std::os::unix::fs::symlink(root.join(".git/x"), root.join("sub")).expect("symlink");
+        let target = root.join("sub/../hooks/post-commit");
+        let line = format!("*** Add File: {}", target.to_string_lossy());
+        let request = claude_permission_request(
+            "apply_patch",
+            &json!({ "command": patch(&[&line, "+x"]) }),
+            None,
+        );
+        let decision = decide_permission(
+            &request,
+            &PolicyContext {
+                extra_deny: &[],
+                workspace_root: None,
+                socket_dir: None,
+                write_sandboxed: false,
+            },
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
     }
 
     #[test]

@@ -28,7 +28,7 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use crate::agent_client::{
     AgentClient, BoxFuture, OnBlocked, OnExit, OnUpdate, PromptError, PromptOutcome,
 };
-use crate::policy::{is_inside_workspace, real_path, severity_of};
+use crate::policy::{is_drive_relative, is_inside_workspace, real_path, severity_of};
 use crate::types::{
     BlockSeverity, PermissionDecision, PermissionKind, PermissionOutcome, PermissionRequest,
 };
@@ -456,7 +456,7 @@ pub async fn connect_acp(opts: AcpOptions) -> Result<Arc<AcpClient>, String> {
                     .write_text_file(true))
                 .terminal(false),
         )
-        .client_info(Implementation::new("agent-sidekick", "0.1.0"));
+        .client_info(Implementation::new("agent-sidekick", crate::daemon::VERSION));
     with_exit(&shared, connection.send_request(initialize).block_task())
         .await
         .map_err(|error| error.message)?;
@@ -913,6 +913,13 @@ fn write_text_file(shared: &Shared, request: WriteTextFileRequest) -> Result<Val
 /// Checks the path as spelled and with its links followed, so a symlink inside the workspace
 /// cannot carry a read or write out of it.
 fn workspace_path(file_path: &Path, cwd: &str) -> Result<PathBuf, AcpError> {
+    if is_drive_relative(&file_path.to_string_lossy()) {
+        return Err(AcpError::new(
+            ErrorCode::INVALID_PARAMS,
+            format!("path is outside the workspace {cwd}"),
+        )
+        .data(json!({ "path": file_path.to_string_lossy().into_owned() })));
+    }
     let resolved = resolve_path(cwd, file_path);
     let spelled = resolved.to_string_lossy();
     let inside = is_inside_workspace(&spelled, cwd)

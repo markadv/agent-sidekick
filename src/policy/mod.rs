@@ -9,6 +9,8 @@ use fancy_regex::Regex;
 use serde::Serialize;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+#[cfg(windows)]
+use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 #[derive(Debug, Clone, Copy)]
@@ -61,9 +63,16 @@ static DESTRUCTIVE: LazyLock<Regex> = LazyLock::new(|| {
 static STDIN_TARGET: LazyLock<Regex> = LazyLock::new(|| {
     compile(r"\|[ \t\n\r\x0B\f]*(?:sudo[ \t\n\r\x0B\f]+)?xargs(?![A-Za-z0-9_])")
 });
+#[cfg(not(windows))]
 static ABSOLUTE_PATH: LazyLock<Regex> = LazyLock::new(|| {
     compile(
         r#"(?:^|[ \t\n\r\x0B\f=:'"])(~[^ \t\n\r\x0B\f'"|;&()/]*(?:/[^ \t\n\r\x0B\f'"|;&()]*)?|/[^ \t\n\r\x0B\f'"|;&()]*)"#,
+    )
+});
+#[cfg(windows)]
+static ABSOLUTE_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    compile(
+        r#"(?:^|[ \t\n\r\x0B\f=:'"])(~[^ \t\n\r\x0B\f'"|;&()/\\]*(?:[\\/][^ \t\n\r\x0B\f'"|;&()]*)?|/[^ \t\n\r\x0B\f'"|;&()]*|[A-Za-z]:[\\/][^ \t\n\r\x0B\f'"|;&()]*|\\\\[^ \t\n\r\x0B\f'"|;&()]*|\\[^ \t\n\r\x0B\f'"|;&()]*)"#,
     )
 });
 static SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
@@ -170,13 +179,15 @@ fn decide_permission_inner(req: &PermissionRequest, ctx: &PolicyContext<'_>) -> 
             BlockSeverity::Hard,
         );
     }
+    let mut claude_config_hit: Option<String> = None;
     if matches!(req.kind, PermissionKind::Edit | PermissionKind::Execute) {
+        let config_dirs = claude_config_dirs();
         let mut tokens = req.paths.clone().unwrap_or_default();
-        tokens.extend(candidate_tokens(req.command.as_deref().unwrap_or("")));
+        tokens.extend(protected_scan_tokens(req.command.as_deref().unwrap_or("")));
         let hits: Vec<(String, Vec<ProtectedKind>)> = tokens
             .into_iter()
             .filter_map(|token| {
-                let kinds = protected_kinds_in_any_dir(&token, req.dirs.as_deref());
+                let kinds = protected_kinds_in_any_dir(&token, req.dirs.as_deref(), &config_dirs);
                 (!kinds.is_empty()).then_some((token, kinds))
             })
             .collect();
@@ -194,13 +205,7 @@ fn decide_permission_inner(req: &PermissionRequest, ctx: &PolicyContext<'_>) -> 
                 .iter()
                 .find(|hit| hit.1.contains(&ProtectedKind::ClaudeConfig))
             {
-                return deny(
-                    format!(
-                        "names {}, a protected path (~/.claude); ask the user to authorise it",
-                        hit.0
-                    ),
-                    BlockSeverity::Soft,
-                );
+                claude_config_hit = Some(hit.0.clone());
             }
         }
     }
@@ -231,6 +236,32 @@ fn decide_permission_inner(req: &PermissionRequest, ctx: &PolicyContext<'_>) -> 
                 BlockSeverity::Soft,
             );
         }
+    }
+    // Last, so a Hard deny (secrets, hooks, git push, …) is never downgraded to these Soft ones.
+    if let Some(hit) = claude_config_hit {
+        return deny(
+            format!("names {hit}, a protected path (~/.claude); ask the user to authorise it"),
+            BlockSeverity::Soft,
+        );
+    }
+    let mut inspected = req.paths.clone().unwrap_or_default();
+    inspected.extend(candidate_tokens(req.command.as_deref().unwrap_or("")));
+    if let Some(hit) = inspected
+        .iter()
+        .find(|target| is_drive_relative_shell_word(target))
+    {
+        return deny(
+            format!(
+                "names {hit}, a drive-relative path that resolves against a per-drive working directory the policy cannot see"
+            ),
+            BlockSeverity::Soft,
+        );
+    }
+    if unscannable_equals_word(req.command.as_deref().unwrap_or("")) {
+        return deny(
+            format!("a word with more than {MAX_SCANNABLE_EQUALS_SIGNS} '=' cannot be scanned for paths"),
+            BlockSeverity::Soft,
+        );
     }
     PermissionDecision {
         outcome: PermissionOutcome::Approve,
@@ -492,7 +523,7 @@ pub fn stray_destructive_path(command: &str, workspace_root: Option<&str>) -> Op
             continue;
         };
         let raw = raw_match.as_str();
-        let spelled = if raw == "~" || raw.starts_with("~/") {
+        let spelled = if is_home_prefixed(raw) {
             format!("{}{}", home_dir(), &raw[1..])
         } else if raw.starts_with('~') {
             // ~name is another user's home; it can never sit inside the repo or temp.
@@ -506,7 +537,13 @@ pub fn stray_destructive_path(command: &str, workspace_root: Option<&str>) -> Op
     }
     if let Some(root) = workspace_root {
         for token in split_on_separator_run(command, is_relative_token_separator) {
-            if !token.split('/').any(|segment| segment == "..") {
+            #[cfg(not(windows))]
+            let has_parent_component = token.split('/').any(|segment| segment == "..");
+            #[cfg(windows)]
+            let has_parent_component = token
+                .split(['/', '\\'])
+                .any(|segment| segment == "..");
+            if !has_parent_component {
                 continue;
             }
             let spelled = format!("{}/{}", resolve_path(root), token);
@@ -564,6 +601,7 @@ pub fn real_path(target: &str) -> String {
     real_path_at_depth(target, 0)
 }
 
+#[cfg(not(windows))]
 fn real_path_at_depth(target: &str, depth: u32) -> String {
     let mut missing: Vec<String> = Vec::new();
     let mut probe = target.to_owned();
@@ -592,6 +630,48 @@ fn real_path_at_depth(target: &str, depth: u32) -> String {
     }
 }
 
+#[cfg(windows)]
+fn real_path_at_depth(target: &str, depth: u32) -> String {
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut probe = PathBuf::from(target);
+    loop {
+        if let Ok(real) = fs::canonicalize(&probe) {
+            let mut combined = real;
+            for part in &missing {
+                combined.push(part);
+            }
+            return normalize_path(&combined.to_string_lossy());
+        }
+        if depth < 40 {
+            let probe_text = probe.to_string_lossy();
+            if let Some(link) = link_target(&probe_text) {
+                let mut next = probe
+                    .parent()
+                    .unwrap_or_else(|| Path::new(""))
+                    .to_path_buf();
+                next.push(link);
+                for part in &missing {
+                    next.push(part);
+                }
+                return real_path_at_depth(&next.to_string_lossy(), depth + 1);
+            }
+        }
+        let Some(parent) = probe.parent().map(|parent| parent.to_path_buf()) else {
+            return normalize_path(target);
+        };
+        if parent == probe {
+            return normalize_path(target);
+        }
+        let name = match probe.components().next_back() {
+            Some(Component::Normal(name)) => name.to_owned(),
+            Some(Component::ParentDir) => std::ffi::OsString::from(".."),
+            _ => return normalize_path(target),
+        };
+        missing.insert(0, name);
+        probe = parent;
+    }
+}
+
 fn link_target(target: &str) -> Option<String> {
     let metadata = fs::symlink_metadata(target).ok()?;
     if !metadata.file_type().is_symlink() {
@@ -602,13 +682,19 @@ fn link_target(target: &str) -> Option<String> {
         .map(|target| target.to_string_lossy().into_owned())
 }
 
-fn protected_kinds_in_any_dir(token: &str, dirs: Option<&[String]>) -> Vec<ProtectedKind> {
+fn protected_kinds_in_any_dir(
+    token: &str,
+    dirs: Option<&[String]>,
+    config_dirs: &[String],
+) -> Vec<ProtectedKind> {
     match dirs {
         Some(dirs) if !dirs.is_empty() => dirs
             .iter()
-            .filter_map(|dir| protected_kind(token, Some(dir)))
+            .filter_map(|dir| protected_kind_in(token, Some(dir), config_dirs))
             .collect(),
-        _ => protected_kind(token, None).into_iter().collect(),
+        _ => protected_kind_in(token, None, config_dirs)
+            .into_iter()
+            .collect(),
     }
 }
 
@@ -643,38 +729,70 @@ fn claude_config_dirs() -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
 pub fn protected_kind(target: &str, cwd: Option<&str>) -> Option<ProtectedKind> {
+    protected_kind_in(target, cwd, &claude_config_dirs())
+}
+
+fn protected_kind_in(
+    target: &str,
+    cwd: Option<&str>,
+    config_dirs: &[String],
+) -> Option<ProtectedKind> {
     let home = home_dir();
     let mut spelled = target.to_owned();
-    if spelled == "~" || spelled.starts_with("~/") {
+    if is_home_prefixed(&spelled) {
         spelled = format!("{}{}", home, &spelled[1..]);
-    } else if spelled == "$HOME" || spelled.starts_with("$HOME/") {
+    } else if env_home_prefixed(&spelled, "$HOME") {
         spelled = format!("{}{}", home, &spelled[5..]);
-    } else if spelled == "${HOME}" || spelled.starts_with("${HOME}/") {
+    } else if env_home_prefixed(&spelled, "${HOME}") {
         spelled = format!("{}{}", home, &spelled[7..]);
-    } else if cwd.is_some() && !spelled.starts_with('/') {
-        spelled = format!("{}/{}", resolve_path(cwd.unwrap_or_default()), spelled);
+    } else if env_home_prefixed(&spelled, "$USERPROFILE") {
+        spelled = format!("{}{}", home, &spelled[12..]);
+    } else if env_home_prefixed(&spelled, "${USERPROFILE}") {
+        spelled = format!("{}{}", home, &spelled[14..]);
+    } else if cwd.is_some() && !is_absolute_path(&spelled) {
+        spelled = resolve_path_from(cwd.unwrap_or_default(), &spelled);
     }
-    let absolute = spelled.starts_with('/');
+    let absolute = is_absolute_path(&spelled);
+    #[cfg(not(windows))]
     let resolved = if absolute {
         resolve_path(&spelled)
     } else {
         spelled.clone()
+    };
+    #[cfg(windows)]
+    let resolved = if absolute {
+        resolve_path(&spelled)
+    } else {
+        normalize_path(&spelled)
     };
     let mut spellings = vec![resolved];
     if absolute {
         spellings.push(real_path(&spelled));
         // The entry itself, its directory resolved: ~/.claude/settings.json can be a link out of ~/.claude,
         // so following the last link too would land outside and miss the config entry being written.
+        #[cfg(not(windows))]
         if let Some((parent, name)) = spelled.rsplit_once('/') {
             if name != "." && name != ".." && !name.is_empty() {
                 let parent = if parent.is_empty() { "/" } else { parent };
                 spellings.push(normalize_path(&format!("{}/{name}", real_path(parent))));
             }
         }
+        #[cfg(windows)]
+        if let (Some(parent), Some(name)) = (
+            Path::new(&spelled).parent(),
+            Path::new(&spelled).file_name(),
+        ) {
+            let name = name.to_string_lossy();
+            if name != "." && name != ".." && !name.is_empty() {
+                let parent = parent.to_string_lossy();
+                spellings.push(normalize_path(&format!("{}/{name}", real_path(&parent))));
+            }
+        }
     }
     for each in &spellings {
-        let normalized = normalize_path(each);
+        let normalized = comparison_key(each);
         let segments: Vec<&str> = normalized.split('/').collect();
         for index in 0..segments.len().saturating_sub(1) {
             if segments[index] == ".git" && segments[index + 1] == "hooks" {
@@ -682,10 +800,19 @@ pub fn protected_kind(target: &str, cwd: Option<&str>) -> Option<ProtectedKind> 
             }
         }
     }
-    let in_config_dir = claude_config_dirs().iter().any(|dir| {
+    #[cfg(not(windows))]
+    let in_config_dir = config_dirs.iter().any(|dir| {
         spellings
             .iter()
             .any(|each| each == dir || each.starts_with(&format!("{dir}/")))
+    });
+    #[cfg(windows)]
+    let in_config_dir = config_dirs.iter().any(|dir| {
+        spellings.iter().any(|each| {
+            let each = comparison_key(each);
+            let dir = comparison_key(dir);
+            each == dir || key_is_inside(&each, &dir)
+        })
     });
     in_config_dir.then_some(ProtectedKind::ClaudeConfig)
 }
@@ -698,9 +825,12 @@ pub fn severity_of(subject: &str) -> BlockSeverity {
                 .iter()
                 .any(|pattern| matches_fail_closed(pattern, spelling))
         })
-        || candidate_tokens(subject)
-            .iter()
-            .any(|token| protected_kind(token, None) == Some(ProtectedKind::GitHooks));
+        || {
+            let config_dirs = claude_config_dirs();
+            protected_scan_tokens(subject).iter().any(|token| {
+                protected_kind_in(token, None, &config_dirs) == Some(ProtectedKind::GitHooks)
+            })
+        };
     if hard {
         BlockSeverity::Hard
     } else {
@@ -708,17 +838,62 @@ pub fn severity_of(subject: &str) -> BlockSeverity {
     }
 }
 
+const MAX_SCANNABLE_EQUALS_SIGNS: usize = 16;
+
+fn unscannable_equals_word(command: &str) -> bool {
+    split_on_separator_run(command, is_word_separator)
+        .iter()
+        .any(|word| word.matches('=').count() > MAX_SCANNABLE_EQUALS_SIGNS)
+}
+
 fn candidate_tokens(command: &str) -> Vec<String> {
     let mut tokens = split_on_separator_run(command, is_shell_separator);
     tokens.extend(
         split_on_separator_run(command, is_word_separator)
             .iter()
-            .map(|word| shell_joined_word(word)),
+            .map(|word| shell_joined_word_with(word, cfg!(windows))),
     );
+    // Every tail costs O(n^2) bytes in a token of n `=` signs, so the scan caps out at
+    // MAX_SCANNABLE_EQUALS_SIGNS tails per word — a word past the cap is denied unscannable
+    // in decide_permission_inner rather than scanned partially.
+    let mut suffixes = Vec::new();
+    for token in &tokens {
+        if token.matches('=').count() > MAX_SCANNABLE_EQUALS_SIGNS {
+            continue;
+        }
+        for (index, _) in token.match_indices('=') {
+            let suffix = &token[index + 1..];
+            if !suffix.is_empty() {
+                suffixes.push(suffix.to_owned());
+            }
+        }
+    }
+    tokens.extend(suffixes);
     tokens
 }
 
 fn shell_joined_word(word: &str) -> String {
+    shell_joined_word_with(word, false)
+}
+
+// Git Bash on Windows treats `\` as an escape, so the protected-path scan checks both
+// the literal Windows spelling and the stripped spelling the shell would pass.
+fn protected_scan_tokens(command: &str) -> Vec<String> {
+    let tokens = candidate_tokens(command);
+    if !cfg!(windows) {
+        return tokens;
+    }
+    let mut all = tokens.clone();
+    for token in tokens {
+        let stripped = shell_joined_word(&token);
+        if !all.contains(&stripped) {
+            all.push(stripped);
+        }
+    }
+    all
+}
+
+fn shell_joined_word_with(word: &str, keep_backslashes: bool) -> String {
     let characters: Vec<char> = word.chars().collect();
     let mut joined = String::new();
     for index in 0..characters.len() {
@@ -729,7 +904,7 @@ fn shell_joined_word(word: &str) -> String {
         {
             continue;
         }
-        if matches!(character, '\'' | '"' | '\\') {
+        if matches!(character, '\'' | '"') || (character == '\\' && !keep_backslashes) {
             continue;
         }
         joined.push(character);
@@ -852,10 +1027,29 @@ fn secret_name_for_glob(segment: &str) -> Option<&'static str> {
         .find(|name| matches_fail_closed(&glob, name))
 }
 
+#[cfg(not(windows))]
 pub fn is_inside_workspace(target: &str, workspace_root: &str) -> bool {
     let root = resolve_path(workspace_root);
     let resolved = resolve_path(target);
     resolved.starts_with(&format!("{root}/"))
+}
+
+#[cfg(windows)]
+pub fn is_inside_workspace(target: &str, workspace_root: &str) -> bool {
+    let root = comparison_key(&real_path(&resolve_path(workspace_root)));
+    let resolved = comparison_key(&real_path(&resolve_path(target)));
+    key_is_inside(&resolved, &root)
+}
+
+#[cfg(windows)]
+fn key_is_inside(target_key: &str, root_key: &str) -> bool {
+    if target_key == root_key {
+        return false;
+    }
+    if root_key.ends_with('/') {
+        return target_key.len() > root_key.len() && target_key.starts_with(root_key);
+    }
+    target_key.starts_with(&format!("{root_key}/"))
 }
 
 fn home_dir() -> String {
@@ -865,6 +1059,59 @@ fn home_dir() -> String {
         .into_owned()
 }
 
+fn is_home_prefixed(target: &str) -> bool {
+    target == "~"
+        || target.starts_with("~/")
+        || (cfg!(windows) && target.starts_with("~\\"))
+}
+
+fn env_home_prefixed(target: &str, prefix: &str) -> bool {
+    let Some(rest) = target.strip_prefix(prefix) else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with('/') || (cfg!(windows) && rest.starts_with('\\'))
+}
+
+#[cfg(not(windows))]
+pub fn is_absolute_path(target: &str) -> bool {
+    target.starts_with('/')
+}
+
+#[cfg(windows)]
+pub fn is_absolute_path(target: &str) -> bool {
+    Path::new(target).has_root()
+}
+
+#[cfg(not(windows))]
+pub fn is_drive_relative(_target: &str) -> bool {
+    false
+}
+
+/// A drive prefix with no root (`C:foo`) resolves against the per-drive working directory,
+/// which the policy cannot observe, so it is never a usable absolute spelling.
+#[cfg(windows)]
+pub fn is_drive_relative(target: &str) -> bool {
+    let path = Path::new(target);
+    !path.has_root() && matches!(path.components().next(), Some(Component::Prefix(_)))
+}
+
+// Git Bash spells `C:foo` as `C\:foo`, so a shell word is drive-relative when its kept
+// spelling is, or its stripped spelling is while the kept spelling is not a drive-absolute
+// literal — `C:\Users` keeps `\` as a separator and must not be caught by the strip, but
+// `\C:foo` has a root without a drive and Git Bash reads it as `C:foo`.
+fn is_drive_relative_shell_word(token: &str) -> bool {
+    is_drive_relative(token)
+        || (is_drive_relative(&shell_joined_word(token)) && !is_drive_absolute_spelling(token))
+}
+
+fn is_drive_absolute_spelling(token: &str) -> bool {
+    let mut characters = token.chars();
+    matches!(characters.next(), Some(character) if character.is_ascii_alphabetic())
+        && matches!(characters.next(), Some(':'))
+        && matches!(characters.next(), Some('\\') | Some('/'))
+}
+
+#[cfg(not(windows))]
 fn normalize_path(target: &str) -> String {
     let absolute = target.starts_with('/');
     let mut segments: Vec<&str> = Vec::new();
@@ -896,7 +1143,90 @@ fn normalize_path(target: &str) -> String {
     }
 }
 
-fn resolve_path(target: &str) -> String {
+#[cfg(windows)]
+fn normalize_path(target: &str) -> String {
+    let path = Path::new(target);
+    let mut prefix_text = String::new();
+    let mut disk_prefix = false;
+    let mut rooted = false;
+    let mut segments: Vec<String> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                prefix_text = match prefix.kind() {
+                    std::path::Prefix::Disk(drive) | std::path::Prefix::VerbatimDisk(drive) => {
+                        disk_prefix = true;
+                        format!("{}:", (drive as char).to_ascii_uppercase())
+                    }
+                    std::path::Prefix::UNC(server, share)
+                    | std::path::Prefix::VerbatimUNC(server, share) => {
+                        format!("//{}/{}", server.to_string_lossy(), share.to_string_lossy())
+                    }
+                    std::path::Prefix::Verbatim(name) => {
+                        format!("//?/{}", name.to_string_lossy())
+                    }
+                    std::path::Prefix::DeviceNS(name) => {
+                        format!("//./{}", name.to_string_lossy())
+                    }
+                };
+                if !disk_prefix {
+                    rooted = true;
+                }
+            }
+            Component::RootDir => rooted = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if segments.last().is_some_and(|last| last != "..") {
+                    segments.pop();
+                } else if !rooted {
+                    segments.push("..".to_owned());
+                }
+            }
+            Component::Normal(segment) => segments.push(segment.to_string_lossy().into_owned()),
+        }
+    }
+    let body = segments.join("/");
+    if rooted {
+        if prefix_text.is_empty() {
+            if body.is_empty() {
+                "/".to_owned()
+            } else {
+                format!("/{body}")
+            }
+        } else if body.is_empty() {
+            if disk_prefix {
+                format!("{prefix_text}/")
+            } else {
+                prefix_text
+            }
+        } else {
+            format!("{prefix_text}/{body}")
+        }
+    } else if body.is_empty() {
+        if prefix_text.is_empty() {
+            ".".to_owned()
+        } else {
+            prefix_text
+        }
+    } else if prefix_text.is_empty() {
+        body
+    } else {
+        format!("{prefix_text}{body}")
+    }
+}
+
+#[cfg(not(windows))]
+fn comparison_key(target: &str) -> String {
+    normalize_path(target)
+}
+
+#[cfg(windows)]
+fn comparison_key(target: &str) -> String {
+    normalize_path(target).to_lowercase()
+}
+
+#[cfg(not(windows))]
+pub fn resolve_path(target: &str) -> String {
     if target.starts_with('/') {
         return normalize_path(target);
     }
@@ -907,6 +1237,74 @@ fn resolve_path(target: &str) -> String {
     normalize_path(&format!("{current}/{target}"))
 }
 
+#[cfg(not(windows))]
+pub fn resolve_path_from(cwd: &str, target: &str) -> String {
+    if target.starts_with('/') {
+        return normalize_path(target);
+    }
+    normalize_path(&format!("{}/{target}", resolve_path(cwd)))
+}
+
+#[cfg(windows)]
+pub fn resolve_path(target: &str) -> String {
+    resolve_windows_path(target, None)
+}
+
+#[cfg(windows)]
+pub fn resolve_path_from(cwd: &str, target: &str) -> String {
+    resolve_windows_path(target, Some(cwd))
+}
+
+/// Git Bash, Cygwin and WSL spell `C:\x` as `/c/x`, `/cygdrive/c/x` and `/mnt/c/x`.
+#[cfg(windows)]
+fn posix_drive_path(target: &str) -> Option<String> {
+    let rest = target
+        .strip_prefix("/cygdrive/")
+        .or_else(|| target.strip_prefix("/mnt/"))
+        .or_else(|| target.strip_prefix('/'))?;
+    let (drive, tail) = rest.split_once('/').unwrap_or((rest, ""));
+    let letter = drive.chars().next()?;
+    if drive.len() != 1 || !letter.is_ascii_alphabetic() {
+        return None;
+    }
+    Some(format!(r"{}:\{}", letter.to_ascii_uppercase(), tail.replace('/', "\\")))
+}
+
+#[cfg(windows)]
+fn resolve_windows_path(target: &str, cwd: Option<&str>) -> String {
+    let mapped = posix_drive_path(target);
+    let target = mapped.as_deref().unwrap_or(target);
+    let target_path = Path::new(target);
+    let has_prefix = matches!(target_path.components().next(), Some(Component::Prefix(_)));
+    if target_path.has_root() && has_prefix {
+        return normalize_path(target);
+    }
+    if target_path.has_root() {
+        let mut resolved = std::env::current_dir().unwrap_or_default();
+        if let Some(cwd) = cwd {
+            resolved.push(cwd);
+        }
+        resolved.push(target);
+        return normalize_path(&resolved.to_string_lossy());
+    }
+    if matches!(target_path.components().next(), Some(Component::Prefix(_))) {
+        // A drive-relative target (`C:..\x`) resolves against per-drive ambient state the
+        // policy cannot see, so it is never joined onto the base: returned verbatim, its
+        // comparison key can never alias an in-workspace path.
+        return target.to_owned();
+    }
+    let base = match cwd {
+        Some(base) => resolve_windows_path(base, None),
+        None => normalize_path(&std::env::current_dir().unwrap_or_default().to_string_lossy()),
+    };
+    normalize_path(&format!("{base}/{target}"))
+}
+
+pub fn canonical_path_key(cwd: &str, target: &str) -> String {
+    comparison_key(&real_path(&resolve_path_from(cwd, target)))
+}
+
+#[cfg(not(windows))]
 fn join_paths(first: &str, missing: &[String]) -> String {
     let mut parts = vec![first.to_owned()];
     parts.extend(missing.iter().cloned());
@@ -945,6 +1343,7 @@ fn dirname_path(target: &str) -> String {
     }
 }
 
+#[cfg(not(windows))]
 fn basename_path(target: &str) -> String {
     let trimmed = target.trim_end_matches('/');
     trimmed
@@ -955,8 +1354,8 @@ fn basename_path(target: &str) -> String {
 }
 
 fn path_relative(from: &str, to: &str) -> String {
-    let from_normalized = normalize_path(from);
-    let to_normalized = normalize_path(to);
+    let from_normalized = comparison_key(from);
+    let to_normalized = comparison_key(to);
     let from_parts: Vec<&str> = from_normalized.split('/').filter(|part| !part.is_empty()).collect();
     let to_parts: Vec<&str> = to_normalized.split('/').filter(|part| !part.is_empty()).collect();
     let mut common = 0;
@@ -976,9 +1375,13 @@ mod tests {
     use super::{
         decide_permission, is_inside_workspace, severity_of, stray_destructive_path, PolicyContext,
     };
+    #[cfg(windows)]
+    use super::real_path;
     use crate::types::{BlockSeverity, PermissionKind, PermissionOutcome, PermissionRequest};
     use fancy_regex::Regex;
-    use std::path::{Path, PathBuf};
+    #[cfg(unix)]
+    use std::path::Path;
+    use std::path::PathBuf;
     use std::time::Duration;
 
     fn base_request(kind: PermissionKind) -> PermissionRequest {
@@ -1045,6 +1448,170 @@ mod tests {
         std::env::home_dir().unwrap().to_string_lossy().into_owned()
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_posix_drive_spelling_resolves_to_a_windows_drive_path() {
+        assert_eq!(super::resolve_windows_path("/c/x", Some(r"D:\base")), "C:/x");
+        assert_eq!(super::resolve_windows_path("x", Some("/c")), "C:/x");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_posix_spellings_without_a_one_letter_drive_are_not_drive_mapped() {
+        assert_eq!(super::resolve_windows_path("/cc/x", Some(r"D:\base")), "D:/cc/x");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_posix_drive_claude_settings_paths_are_denied() {
+        let real_home = real_path(&home());
+        let (drive, home_tail) = real_home.split_once(':').unwrap();
+        let drive = drive.to_ascii_lowercase();
+        let home_tail = home_tail.trim_start_matches('/');
+        for posix_home in [
+            format!("/{drive}/{home_tail}"),
+            format!("/cygdrive/{drive}/{home_tail}"),
+            format!("/mnt/{drive}/{home_tail}"),
+        ] {
+            let command = format!("cat {posix_home}/.claude/settings.json");
+            let decision = decide_permission(&execute_request(&command), &ctx());
+            assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_qualified_cwd_relative_claude_settings_is_denied() {
+        let cwd = format!(r"{}\acme-example\repo", home());
+        let mut request = edit_request(&[r"../../.claude/settings.json"]);
+        request.dirs = Some(vec![cwd]);
+        let decision = decide_permission(&request, &ctx());
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_short_temp_path_resolves_to_its_long_form() {
+        let directory = tempfile::tempdir().unwrap();
+        let short = directory.path().to_string_lossy().into_owned();
+        assert!(short.contains('~'), "windows ci tempdir must use an 8.3 user directory");
+        let long = std::fs::canonicalize(directory.path())
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(real_path(&short), real_path(&long));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_mixed_separator_claude_settings_path_is_denied() {
+        let target = format!(r"{}\Documents/../.claude/settings.json", home());
+        let decision = decide_permission(&edit_request(&[target.as_str()]), &ctx());
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_relative_claude_settings_path_is_denied() {
+        let cwd = format!(r"{}\repo", home());
+        let mut request = edit_request(&[r"C:..\..\.claude\settings.json"]);
+        request.dirs = Some(vec![cwd]);
+        let decision = decide_permission(&request, &ctx());
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_relative_does_not_downgrade_a_git_push_hard_deny() {
+        let decision = decide_permission(&execute_request("cat C:foo; git push"), &ctx());
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        assert_eq!(decision.severity, Some(BlockSeverity::Hard));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_relative_edit_is_denied_naming_the_spelling() {
+        let cwd = format!(r"{}\repo", home());
+        let mut request = edit_request(&[r"C:foo"]);
+        request.dirs = Some(vec![cwd]);
+        let decision = decide_permission(&request, &ctx());
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        assert!(decision.reason.contains("C:foo"), "{}", decision.reason);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_relative_path_after_an_equals_sign_is_denied() {
+        let request = execute_request(r"x --out=C:..\.git\hooks\post-commit");
+        let decision = decide_permission(&request, &ctx());
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        assert!(
+            decision.reason.contains(r"C:..\.git\hooks\post-commit"),
+            "{}",
+            decision.reason
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_msbuild_property_drive_relative_path_is_denied() {
+        let request = execute_request(r"msbuild /p:OutDir=C:..\..\.claude\");
+        let decision = decide_permission(&request, &ctx());
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        assert!(
+            decision.reason.contains(r"C:..\..\.claude\"),
+            "{}",
+            decision.reason
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_root_relative_backslash_then_drive_relative_is_denied() {
+        let decision = sandboxed_exec("cat \\C:foo", false);
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_root_relative_backslash_then_escaped_drive_relative_is_denied() {
+        let decision = sandboxed_exec("cat \\C\\:foo", false);
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_backslash_escaped_claude_settings_is_a_soft_deny_in_a_lane_without_a_write_sandbox(
+    ) {
+        let decision = sandboxed_exec("cat ~/.cl\\aude/settings.json", false);
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        assert_eq!(decision.severity, Some(BlockSeverity::Soft));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_backslash_escaped_git_hooks_is_a_hard_deny() {
+        let decision = sandboxed_exec("cat .git/ho\\oks/pre-commit", false);
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        assert_eq!(decision.severity, Some(BlockSeverity::Hard));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_backslash_escaped_drive_relative_cat_is_denied() {
+        let decision = sandboxed_exec("cat C\\:foo", false);
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        assert!(decision.reason.contains("C\\:foo"), "{}", decision.reason);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_backslash_escaped_drive_relative_rm_is_denied() {
+        let decision = sandboxed_exec("rm -rf C\\:../../x", false);
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        assert!(decision.reason.contains("C\\:../../x"), "{}", decision.reason);
+    }
+
     struct TempDir(PathBuf);
 
     impl TempDir {
@@ -1062,6 +1629,7 @@ mod tests {
             self.0.to_string_lossy().into_owned()
         }
 
+        #[cfg(unix)]
         fn join(&self, child: &str) -> PathBuf {
             self.0.join(child)
         }
@@ -1073,6 +1641,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn path_string(path: &Path) -> String {
         path.to_string_lossy().into_owned()
     }
@@ -1397,10 +1966,12 @@ mod tests {
         assert_eq!(workspace_decision("rm -rf a~b/c", "/repo").outcome, PermissionOutcome::Approve);
     }
 
+    #[cfg(unix)]
     fn symlink(target: &str, link: &Path) {
         std::os::unix::fs::symlink(target, link).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_symlink_out_of_the_repo_is_caught_by_its_real_target() {
         let root = TempDir::new("symlink-out-of-repo");
@@ -1420,6 +1991,7 @@ mod tests {
         assert_eq!(stray_destructive_path("ls && rm -rf /usr/lib", Some("/repo")), Some("/usr/lib".to_owned()));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_missing_file_under_a_symlinked_directory_is_caught_by_the_links_real_target() {
         let root = TempDir::new("missing-under-symlink");
@@ -1447,6 +2019,7 @@ mod tests {
         assert_eq!(stray_destructive_path("rm -rf /var/folders/zz/x", Some("/repo")), Some("/var/folders/zz/x".to_owned()));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_dotdot_after_a_symlink_is_resolved_where_the_kernel_lands_it() {
         let root = TempDir::new("dotdot-after-symlink");
@@ -1458,6 +2031,7 @@ mod tests {
         assert_eq!(stray_destructive_path(&format!("rm -rf {root_text}/build/../dist"), Some(root_text.as_str())), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_dangling_symlink_is_checked_at_the_place_it_points_to() {
         let root = TempDir::new("dangling-symlink");
@@ -1468,6 +2042,7 @@ mod tests {
         assert_eq!(stray_destructive_path(&format!("truncate -s0 {}/in", root.string()), Some("/repo")), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_workspace_root_spelled_through_a_symlink_allows_new_files_at_its_real_place() {
         let root = TempDir::new("workspace-through-symlink");
@@ -1569,6 +2144,7 @@ mod tests {
         assert_eq!(decide_permission(&read_request(&["/repo/.git/hooks/post-commit"]), &ctx()).outcome, PermissionOutcome::Approve);
     }
 
+    #[cfg(unix)]
     #[test]
     fn writes_under_claude_personal_or_through_a_link_into_claude_are_denied() {
         let home = home();
@@ -1662,6 +2238,85 @@ mod tests {
         worker.join().unwrap();
         assert_eq!(outcome, PermissionOutcome::Approve);
         assert!(elapsed < Duration::from_millis(3_500), "{elapsed:?}");
+    }
+
+    #[test]
+    fn a_pathological_equals_sign_token_is_decided_in_linear_time() {
+        let command = format!("x {}", "=a".repeat(100_000));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let context = PolicyContext {
+                extra_deny: &[],
+                workspace_root: None,
+                socket_dir: None,
+                write_sandboxed: false,
+            };
+            let start = std::time::Instant::now();
+            let decision = decide_permission(&execute_request(&command), &context);
+            sender.send((start.elapsed(), decision)).unwrap();
+        });
+        let (elapsed, decision) = receiver
+            .recv_timeout(Duration::from_secs(4))
+            .expect("pathological equals sign token timed out");
+        worker.join().unwrap();
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        assert_eq!(decision.severity, Some(BlockSeverity::Soft));
+        assert!(elapsed < Duration::from_millis(3_500), "{elapsed:?}");
+    }
+
+    #[test]
+    fn git_hooks_hidden_after_nested_equals_signs_are_a_hard_deny() {
+        let decision = decide_permission(&execute_request("x a=b=.git/hooks/x=y"), &ctx());
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        assert_eq!(decision.severity, Some(BlockSeverity::Hard));
+    }
+
+    #[test]
+    fn a_claude_config_path_does_not_downgrade_a_git_push_hard_deny() {
+        let decision = sandboxed_exec("cat ~/.claude/settings.json; git push", false);
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        assert_eq!(decision.severity, Some(BlockSeverity::Hard));
+    }
+
+    #[test]
+    fn an_unscannable_equals_word_does_not_downgrade_a_git_push_hard_deny() {
+        let command = format!("echo {}; git push", "=".repeat(17));
+        let decision = decide_permission(&execute_request(&command), &ctx());
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        assert_eq!(decision.severity, Some(BlockSeverity::Hard));
+    }
+
+    #[test]
+    fn an_unscannable_equals_word_does_not_downgrade_a_secret_hard_deny() {
+        let command = format!("echo {}; cat .env", "=".repeat(17));
+        let decision = decide_permission(&execute_request(&command), &ctx());
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        assert_eq!(decision.severity, Some(BlockSeverity::Hard));
+    }
+
+    #[test]
+    fn a_userprofile_claude_settings_path_is_denied() {
+        let decision = decide_permission(
+            &execute_request("cat $USERPROFILE/.claude/settings.json"),
+            &ctx(),
+        );
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+    }
+
+    #[test]
+    fn an_expanded_userprofile_claude_settings_path_is_denied() {
+        let decision = decide_permission(
+            &execute_request("cat ${USERPROFILE}/.claude/settings.json"),
+            &ctx(),
+        );
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+    }
+
+    #[test]
+    fn claude_settings_hidden_after_nested_equals_signs_are_denied_in_a_lane_without_a_write_sandbox(
+    ) {
+        let decision = sandboxed_exec("x a=b=~/.claude/settings.json=y", false);
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
     }
 
     #[test]
@@ -1902,9 +2557,32 @@ mod tests {
         a_sandboxed_lane_whose_workspace_is_the_home_dir_keeps_the_config_rule,
         home()
     );
+    #[cfg(not(windows))]
+    fn filesystem_root() -> String {
+        "/".to_owned()
+    }
+
+    // Windows has no single filesystem root: each drive has its own, and `/` resolves against
+    // the process drive, which need not be home's. The workspace this test means is the root
+    // of the drive the config directory lives on.
+    #[cfg(windows)]
+    fn filesystem_root() -> String {
+        let home = home();
+        let mut root = std::path::PathBuf::new();
+        for component in std::path::Path::new(&home).components() {
+            match component {
+                std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                    root.push(component.as_os_str())
+                }
+                _ => break,
+            }
+        }
+        root.to_string_lossy().into_owned()
+    }
+
     workspace_overlap_case!(
         a_sandboxed_lane_whose_workspace_is_the_filesystem_root_keeps_the_config_rule,
-        "/".to_owned()
+        filesystem_root()
     );
 
     #[test]
@@ -1920,6 +2598,7 @@ mod tests {
         assert_eq!(decision.severity, Some(BlockSeverity::Soft));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_write_through_a_link_into_git_is_a_hard_deny() {
         let scratch = TempDir::new("write-through-git-link");
@@ -1937,5 +2616,36 @@ mod tests {
         let decision = decide_permission(&request, &context);
         assert_eq!(decision.outcome, PermissionOutcome::Deny);
         assert_eq!(decision.severity, Some(BlockSeverity::Hard));
+    }
+
+    #[test]
+    fn a_joined_word_keeps_backslashes_in_windows_mode() {
+        assert_eq!(
+            super::shell_joined_word_with("C:\\Users\\runneradmin\\.claude\\settings.json", true),
+            "C:\\Users\\runneradmin\\.claude\\settings.json"
+        );
+    }
+
+    #[test]
+    fn a_joined_word_strips_backslashes_in_unix_mode() {
+        assert_eq!(super::shell_joined_word_with(".e\\nv", false), ".env");
+    }
+
+    #[test]
+    fn a_joined_word_strips_quotes_in_both_modes() {
+        assert_eq!(super::shell_joined_word_with("\"C\":x", true), "C:x");
+        assert_eq!(super::shell_joined_word_with("\"C\":x", false), "C:x");
+    }
+
+    #[test]
+    fn candidate_tokens_include_every_equals_sign_tail_within_the_scan_cap() {
+        let tokens = super::candidate_tokens(r"x --out=C:..\.git\hooks\post-commit");
+        assert!(
+            tokens.iter().any(|token| token == r"C:..\.git\hooks\post-commit"),
+            "{tokens:?}"
+        );
+        let tokens = super::candidate_tokens("msbuild /p:OutDir=target=dir");
+        assert!(tokens.iter().any(|token| token == "target=dir"), "{tokens:?}");
+        assert!(tokens.iter().any(|token| token == "dir"), "{tokens:?}");
     }
 }

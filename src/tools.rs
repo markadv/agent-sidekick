@@ -84,11 +84,16 @@ impl Tools {
             self.default_timeout_ms
         );
         let lane = json!({ "session": { "type": "string" }, "cwd": { "type": "string" } });
+        let verdict_note = if self.owed.is_some() {
+            " A lane in \"verdict_owed\" holds a result you have not judged yet: judge it with your own gate."
+        } else {
+            ""
+        };
         vec![
             tool(
                 "agent_send",
                 format!(
-                    "Send a prompt to a sidekick lane, a persistent coding session that edits and runs commands in the target repo. Use it for implementation and fix loops; keep judgement local. {blocks_until}; {{\"status\":\"running\"}} means collect it with agent_wait. A done result returns \"summary\" and a \"report\" file path. Escalate every \"blocked\" entry to the user verbatim; never retry a HARD BLOCK, and re-send a SOFT BLOCK only after the user agrees. 'adapter' (config/agent-adapters.json) and 'model' bind on the lane's first send; to escalate, use a new 'session'. 'role' (config/agent-roles.json) replaces 'adapter', with fallback on usage limits. \"health.did\" counts completed {{reads, edits, commands}}: a done turn with 0 edits and 0 commands changed nothing. advise \"continue\" is not task success; run your own gate. advise \"escalate\": re-brief on a stronger model in a new session. A lane in \"verdict_owed\" holds a result you have not judged yet: judge it with your own gate. {LANE_ARGS_NOTE}"
+                    "Send a prompt to a sidekick lane, a persistent coding session that edits and runs commands in the target repo. Use it for implementation and fix loops; keep judgement local. {blocks_until}; {{\"status\":\"running\"}} means collect it with agent_wait. A done result returns \"summary\" and a \"report\" file path. Escalate every \"blocked\" entry to the user verbatim; never retry a HARD BLOCK, and re-send a SOFT BLOCK only after the user agrees. 'adapter' (config/agent-adapters.json) and 'model' bind on the lane's first send; to escalate, use a new 'session'. 'role' (config/agent-roles.json) replaces 'adapter', with fallback on usage limits. \"health.did\" counts completed {{reads, edits, commands}}: a done turn with 0 edits and 0 commands changed nothing. advise \"continue\" is not task success; run your own gate. advise \"escalate\": re-brief on a stronger model in a new session.{verdict_note} {LANE_ARGS_NOTE}"
                 ),
                 json!({
                     "prompt": { "type": "string" },
@@ -238,7 +243,7 @@ impl Tools {
 impl ServerHandler for Tools {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("agent-sidekick", "0.1.0"))
+            .with_server_info(Implementation::new("agent-sidekick", crate::daemon::VERSION))
     }
 
     async fn list_tools(

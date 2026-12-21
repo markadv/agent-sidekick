@@ -254,6 +254,8 @@ fn tool_call(
 }
 
 fn spawn_shell(script: &str, detached: bool) -> Option<u32> {
+    #[cfg(not(unix))]
+    let _ = detached;
     let mut command = Command::new("sh");
     command
         .arg("-c")

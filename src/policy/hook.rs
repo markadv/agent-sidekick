@@ -45,7 +45,7 @@ fn socket_name(socket: &str) -> std::io::Result<Name<'_>> {
     let pipe = path
         .parent()
         .and_then(|parent| parent.file_name())
-        .unwrap_or_else(|| path.as_os_str());
+        .unwrap_or(path.as_os_str());
     pipe.to_ns_name::<GenericNamespaced>()
 }
 
@@ -87,17 +87,10 @@ pub async fn run_hook(payload: Vec<u8>, socket: Option<String>) -> HookOutcome {
     let exchange = async {
         let name = socket_name(&socket)?;
         let mut stream = Stream::connect(name).await?;
+        stream
+            .write_all(&(payload.len() as u32).to_be_bytes())
+            .await?;
         stream.write_all(&payload).await?;
-        #[cfg(unix)]
-        {
-            let Stream::UdSocket(uds) = &mut stream;
-            uds.inner_mut().shutdown().await?;
-        }
-        #[cfg(windows)]
-        {
-            let Stream::NamedPipe(pipe) = &mut stream;
-            pipe.inner_mut().shutdown().await?;
-        }
         let mut reply = Vec::new();
         stream.read_to_end(&mut reply).await?;
         Ok::<Vec<u8>, std::io::Error>(reply)
@@ -159,8 +152,10 @@ mod tests {
     fn spawn_reply_server(listener: Listener, reply: &'static str) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut conn = listener.accept().await.unwrap();
-            let mut payload = Vec::new();
-            conn.read_to_end(&mut payload).await.unwrap();
+            let mut length = [0; 4];
+            conn.read_exact(&mut length).await.unwrap();
+            let mut payload = vec![0; u32::from_be_bytes(length) as usize];
+            conn.read_exact(&mut payload).await.unwrap();
             assert_eq!(payload.as_slice(), PAYLOAD);
             conn.write_all(reply.as_bytes()).await.unwrap();
             drop(conn);
@@ -225,8 +220,10 @@ mod tests {
         let listener = listener_for(&socket);
         let server = tokio::spawn(async move {
             let mut conn = listener.accept().await.unwrap();
-            let mut payload = Vec::new();
-            conn.read_to_end(&mut payload).await.unwrap();
+            let mut length = [0; 4];
+            conn.read_exact(&mut length).await.unwrap();
+            let mut payload = vec![0; u32::from_be_bytes(length) as usize];
+            conn.read_exact(&mut payload).await.unwrap();
             assert_eq!(payload.as_slice(), PAYLOAD);
             std::future::pending::<()>().await;
         });
