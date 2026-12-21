@@ -94,7 +94,8 @@ jobs:
           # The pin is the hash of the published tarball itself; the .sha256 side file must agree with it.
           hash_of() { sha256sum "hashes/agent-sidekick-${REF_NAME}-$1.tar.gz" | cut -d' ' -f1; }
           for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-msvc; do
-            published=$(hash_of "$target") || { echo "no tarball for $target"; exit 1; }
+            published=$(hash_of "$target")
+            echo "$published" | grep -Eqx '[0-9a-f]{64}' || { echo "no tarball for $target"; exit 1; }
             [ "$published" = "$(cut -d' ' -f1 "hashes/agent-sidekick-${REF_NAME}-$target.tar.gz.sha256")" ] || { echo "sha256 side file disagrees for $target"; exit 1; }
           done
           cat > plugin/sidekick-pin.json <<EOF
