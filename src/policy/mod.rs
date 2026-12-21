@@ -138,7 +138,10 @@ fn decide_permission_inner(req: &PermissionRequest, ctx: &PolicyContext<'_>) -> 
     }
     let mut inspected = req.paths.clone().unwrap_or_default();
     inspected.extend(candidate_tokens(req.command.as_deref().unwrap_or("")));
-    if let Some(hit) = inspected.iter().find(|target| is_drive_relative(target)) {
+    if let Some(hit) = inspected
+        .iter()
+        .find(|target| is_drive_relative_shell_word(target))
+    {
         return deny(
             format!(
                 "names {hit}, a drive-relative path that resolves against a per-drive working directory the policy cannot see"
@@ -830,11 +833,20 @@ fn candidate_tokens(command: &str) -> Vec<String> {
             .iter()
             .map(|word| shell_joined_word_with(word, cfg!(windows))),
     );
+    // Only the tails after the first and the last `=`: every suffix would cost
+    // O(n^2) bytes in a token of n `=` signs, and these two still cover both the
+    // `--out=path` shape and the innermost value of a nested `a=b=c`.
     let mut suffixes = Vec::new();
     for token in &tokens {
-        for (index, _) in token.match_indices('=') {
-            let suffix = &token[index + 1..];
+        let first = token.find('=').map(|index| &token[index + 1..]);
+        let last = token.rfind('=').map(|index| &token[index + 1..]);
+        if let Some(suffix) = first {
             if !suffix.is_empty() {
+                suffixes.push(suffix.to_owned());
+            }
+        }
+        if let Some(suffix) = last {
+            if !suffix.is_empty() && last != first {
                 suffixes.push(suffix.to_owned());
             }
         }
@@ -1064,6 +1076,14 @@ pub fn is_drive_relative(_target: &str) -> bool {
 pub fn is_drive_relative(target: &str) -> bool {
     let path = Path::new(target);
     !path.has_root() && matches!(path.components().next(), Some(Component::Prefix(_)))
+}
+
+// Git Bash spells `C:foo` as `C\:foo`, so a shell word is drive-relative when its kept
+// spelling is, or its stripped spelling is while the kept spelling has no root — a rooted
+// literal like `C:\Users` keeps `\` as a separator and must not be caught by the strip.
+fn is_drive_relative_shell_word(token: &str) -> bool {
+    is_drive_relative(token)
+        || (is_drive_relative(&shell_joined_word(token)) && !std::path::Path::new(token).has_root())
 }
 
 #[cfg(not(windows))]
@@ -1479,6 +1499,22 @@ mod tests {
         let decision = sandboxed_exec("cat .git/ho\\oks/pre-commit", false);
         assert_eq!(decision.outcome, PermissionOutcome::Deny);
         assert_eq!(decision.severity, Some(BlockSeverity::Hard));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_backslash_escaped_drive_relative_cat_is_denied() {
+        let decision = sandboxed_exec("cat C\\:foo", false);
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        assert!(decision.reason.contains("C\\:foo"), "{}", decision.reason);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_backslash_escaped_drive_relative_rm_is_denied() {
+        let decision = sandboxed_exec("rm -rf C\\:../../x", false);
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        assert!(decision.reason.contains("C\\:../../x"), "{}", decision.reason);
     }
 
     struct TempDir(PathBuf);
@@ -2110,6 +2146,29 @@ mod tests {
     }
 
     #[test]
+    fn a_pathological_equals_sign_token_is_decided_in_linear_time() {
+        let command = format!("x {}", "=a".repeat(100_000));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let context = PolicyContext {
+                extra_deny: &[],
+                workspace_root: None,
+                socket_dir: None,
+                write_sandboxed: false,
+            };
+            let start = std::time::Instant::now();
+            let decision = decide_permission(&execute_request(&command), &context);
+            sender.send((start.elapsed(), decision.outcome)).unwrap();
+        });
+        let (elapsed, outcome) = receiver
+            .recv_timeout(Duration::from_secs(4))
+            .expect("pathological equals sign token timed out");
+        worker.join().unwrap();
+        assert_eq!(outcome, PermissionOutcome::Approve);
+        assert!(elapsed < Duration::from_millis(3_500), "{elapsed:?}");
+    }
+
+    #[test]
     fn a_request_naming_the_policy_socket_directory_is_denied() {
         let socket_dir = std::env::temp_dir()
             .join("agent-sidekick-policy-test")
@@ -2428,7 +2487,7 @@ mod tests {
     }
 
     #[test]
-    fn candidate_tokens_include_every_suffix_after_an_equals_sign() {
+    fn candidate_tokens_include_the_tails_after_the_first_and_last_equals_sign() {
         let tokens = super::candidate_tokens(r"x --out=C:..\.git\hooks\post-commit");
         assert!(
             tokens.iter().any(|token| token == r"C:..\.git\hooks\post-commit"),
