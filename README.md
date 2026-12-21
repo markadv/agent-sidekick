@@ -44,14 +44,32 @@ A **lane** is one long-lived conversation with one agent in one folder. Send to 
 
 You need the agent CLIs you want to use (`claude`, `codex`) on your `PATH`.
 
-**Download a prebuilt binary** from the [latest release](https://github.com/markadv/agent-sidekick/releases/latest). Builds exist for macOS and Linux, on Apple Silicon or Intel and on arm64 or x86_64. Pick your machine's file, then:
+**Download a prebuilt binary.** Each command below fetches the [latest release](https://github.com/markadv/agent-sidekick/releases/latest), picks the file for your machine and puts `agent-sidekick` in `~/.local/bin`. Paste it into a terminal.
+
+*macOS and Linux* (Apple Silicon or Intel, arm64 or x86_64):
 
 ```sh
-tar -xzf agent-sidekick-*.tar.gz
-install -m 755 agent-sidekick-*/agent-sidekick ~/.local/bin/agent-sidekick
+(
+  set -e
+  repo=https://github.com/markadv/agent-sidekick
+  tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$repo/releases/latest" | sed 's|.*/||')
+  arch=$(uname -m | sed 's/arm64/aarch64/')
+  case "$(uname -s)" in Darwin) os=apple-darwin ;; *) os=unknown-linux-gnu ;; esac
+  name="agent-sidekick-$tag-$arch-$os"
+  tmp=$(mktemp -d)
+  curl -fsSL "$repo/releases/download/$tag/$name.tar.gz" | tar -xz -C "$tmp"
+  mkdir -p ~/.local/bin
+  install -m 755 "$tmp/$name/agent-sidekick" ~/.local/bin/agent-sidekick
+  rm -rf "$tmp"
+  echo "installed $tag"
+)
 ```
 
-Each file has a matching `.sha256` to check it against.
+If `agent-sidekick` is not found afterwards, add `~/.local/bin` to your `PATH`.
+
+*Windows*: there is no native Windows build, because the server uses Unix sockets. Install [WSL](https://learn.microsoft.com/windows/wsl/install) (`wsl --install` in PowerShell), open the Linux terminal it gives you and paste the macOS and Linux command above.
+
+You can also pick a file by hand from the release page. Each one has a matching `.sha256` to check it against.
 
 **Or build from source** with a recent stable [Rust toolchain](https://rustup.rs/):
 
