@@ -11,6 +11,7 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 #[cfg(unix)]
 use std::thread;
+#[cfg(unix)]
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -95,6 +96,8 @@ async fn a_lane_refuses_to_open_when_no_socket_base_fits_the_path_limit() {
     sidekick.close().await;
 }
 
+// Windows ends the turn's whole job object, so the late .gc-done writer never runs.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reset_during_a_turn_cannot_let_its_late_result_rewrite_the_session_id() {
     let sidekick = Sidekick::start(json!([fake_claude_entry("claude", &[], None)])).await;
