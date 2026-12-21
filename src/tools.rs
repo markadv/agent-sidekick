@@ -243,7 +243,7 @@ impl Tools {
 impl ServerHandler for Tools {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("agent-sidekick", "0.1.0"))
+            .with_server_info(Implementation::new("agent-sidekick", crate::daemon::VERSION))
     }
 
     async fn list_tools(

@@ -456,7 +456,7 @@ pub async fn connect_acp(opts: AcpOptions) -> Result<Arc<AcpClient>, String> {
                     .write_text_file(true))
                 .terminal(false),
         )
-        .client_info(Implementation::new("agent-sidekick", "0.1.0"));
+        .client_info(Implementation::new("agent-sidekick", crate::daemon::VERSION));
     with_exit(&shared, connection.send_request(initialize).block_task())
         .await
         .map_err(|error| error.message)?;

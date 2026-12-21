@@ -108,14 +108,12 @@ pub fn control_line(request: ControlRequest) -> String {
     format!("{line}\n")
 }
 
-/// True when `theirs` is a higher dotted version than `ours`. A part that is not a number
-/// compares as unknown, and unknown is never newer: a garbled hello must not drain the server.
+/// True when `theirs` has a higher semver precedence than `ours`, so `0.2.0-rc.1` is newer than
+/// `0.1.0` and older than `0.2.0`. A version that does not parse is never newer: a garbled hello
+/// must not drain the server.
 pub fn is_newer(theirs: &str, ours: &str) -> bool {
-    fn parts(version: &str) -> Option<Vec<u64>> {
-        version.split('.').map(|part| part.parse().ok()).collect()
-    }
-    match (parts(theirs), parts(ours)) {
-        (Some(theirs), Some(ours)) => theirs > ours,
+    match (semver::Version::parse(theirs), semver::Version::parse(ours)) {
+        (Ok(theirs), Ok(ours)) => theirs > ours,
         _ => false,
     }
 }
@@ -357,6 +355,15 @@ mod tests {
         assert!(!is_newer("0.1.0", "0.1.0"));
         assert!(!is_newer("0.0.9", "0.1.0"));
         assert!(!is_newer("9.x", "0.1.0"));
+    }
+
+    #[test]
+    fn orders_release_candidates_by_semver() {
+        assert!(is_newer("0.2.0-rc.1", "0.1.0"));
+        assert!(is_newer("0.2.0", "0.2.0-rc.1"));
+        assert!(is_newer("0.2.0-rc.10", "0.2.0-rc.2"));
+        assert!(!is_newer("0.2.0-rc.1", "0.2.0"));
+        assert!(!is_newer("0.2.0-rc.1", "0.2.0-rc.1"));
     }
 
     #[cfg(unix)]

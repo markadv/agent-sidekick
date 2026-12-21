@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "agent-sidekick"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "agent-client-protocol",
  "clap",
@@ -56,6 +56,7 @@ dependencies = [
  "interprocess",
  "libc",
  "rmcp",
+ "semver",
  "serde",
  "serde_json",
  "sha2",
