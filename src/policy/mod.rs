@@ -79,15 +79,16 @@ static SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
         r"(\.env|\.env\.)",
         r"id_(rsa|ed25519)",
-        r"\.ssh/",
-        r"secrets?/",
+        r"\.ssh[\\/]",
+        r"secrets?[\\/]",
         r"credentials?",
         r"secret[^/]{0,200}\.(json|ya?ml)",
         r"[^/]{0,200}key[^/]{0,200}\.(pem|key)",
-        r"devin/config\.json",
-        r"/etc/(passwd|shadow)",
+        r"devin[\\/]config\.json",
+        r"[\\/]etc[\\/](passwd|shadow)",
     ]
     .iter()
+    // [\\/]: a Windows path separates with either slash, so C:\Users\u\.ssh\config is a secret.
     // Case-insensitive: macOS and Windows paths ignore case, so .ENV opens .env.
     .map(|pattern| compile(&format!("(?i){pattern}")))
     .collect()
@@ -1729,6 +1730,25 @@ mod tests {
         }
         assert_eq!(decide_permission(&read_request(&["/repo/.ENV"]), &ctx()).outcome, PermissionOutcome::Deny);
         assert_eq!(severity_of("cat .ENV"), BlockSeverity::Hard);
+    }
+
+    #[test]
+    fn secret_paths_spelled_with_windows_backslashes_are_denied() {
+        let paths = [
+            r"C:\Users\u\.ssh\config",
+            r"C:\repo\deploy\secrets\x.yaml",
+            r"C:\repo\deploy\secret\db.json",
+            r"C:\repo\conf\prod-secret.yaml",
+            r"C:\repo\tls\server-key.pem",
+            r"C:\Users\u\.config\devin\config.json",
+            r"\etc\passwd",
+        ];
+        for path in paths {
+            assert_eq!(decide_permission(&read_request(&[path]), &ctx()).outcome, PermissionOutcome::Deny, "{path}");
+            let command = format!("type {path}");
+            assert_eq!(execute_outcome(&command), PermissionOutcome::Deny, "{command}");
+            assert_eq!(severity_of(&command), BlockSeverity::Hard, "{command}");
+        }
     }
 
     #[test]
