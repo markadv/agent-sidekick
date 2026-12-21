@@ -65,9 +65,13 @@ You need the agent CLIs you want to use (`claude`, `codex`) on your `PATH`.
 )
 ```
 
-If `agent-sidekick` is not found afterwards, add `~/.local/bin` to your `PATH`.
+If `agent-sidekick` is not found afterwards, `~/.local/bin` is not on your `PATH`. On macOS, run this, then open a new terminal:
 
-*Windows*: there is no native Windows build, because the server uses Unix sockets. Install [WSL](https://learn.microsoft.com/windows/wsl/install) (`wsl --install` in PowerShell), open the Linux terminal it gives you and paste the macOS and Linux command above.
+```sh
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
+```
+
+*Windows*: there is no native Windows build, because the server uses Unix sockets. Install [WSL](https://learn.microsoft.com/windows/wsl/install) (`wsl --install` in PowerShell), open the Linux terminal it gives you and paste the macOS and Linux command above. Install the agent CLIs and run the registration step below inside WSL too, because the Windows side cannot see them. The default Ubuntu in WSL is new enough; an older install needs the [Linux note](#linux-note).
 
 You can also pick a file by hand from the release page. Each one has a matching `.sha256` to check it against.
 
