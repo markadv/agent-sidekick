@@ -44,32 +44,15 @@ A **lane** is one long-lived conversation with one agent in one folder. Send to 
 
 You need the agent CLIs you want to use (`claude`, `codex`) on your `PATH`.
 
-**Download a prebuilt binary.** Each command below fetches the [latest release](https://github.com/markadv/agent-sidekick/releases/latest), picks the file for your machine and puts `agent-sidekick` in `~/.local/bin`. Paste it into a terminal.
+**Download a prebuilt binary.** The command below fetches the [latest release](https://github.com/markadv/agent-sidekick/releases/latest), picks the file for your machine and puts `agent-sidekick` in `~/.local/bin`. Paste it into a terminal.
 
 *macOS and Linux* (Apple Silicon or Intel, arm64 or x86_64):
 
 ```sh
-(
-  set -e
-  repo=https://github.com/markadv/agent-sidekick
-  tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$repo/releases/latest" | sed 's|.*/||')
-  arch=$(uname -m | sed 's/arm64/aarch64/')
-  case "$(uname -s)" in Darwin) os=apple-darwin ;; *) os=unknown-linux-gnu ;; esac
-  name="agent-sidekick-$tag-$arch-$os"
-  tmp=$(mktemp -d)
-  curl -fsSL "$repo/releases/download/$tag/$name.tar.gz" | tar -xz -C "$tmp"
-  mkdir -p ~/.local/bin
-  install -m 755 "$tmp/$name/agent-sidekick" ~/.local/bin/agent-sidekick
-  rm -rf "$tmp"
-  echo "installed $tag"
-)
+curl -fsSL https://raw.githubusercontent.com/markadv/agent-sidekick/main/install.sh | sh
 ```
 
-If `agent-sidekick` is not found afterwards, `~/.local/bin` is not on your `PATH`. On macOS, run this, then open a new terminal:
-
-```sh
-echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
-```
+It tells you if `~/.local/bin` is not on your `PATH` and what to run about it. You can read the script first: [`install.sh`](install.sh).
 
 *Windows*: there is no native Windows build, because the server uses Unix sockets. Install [WSL](https://learn.microsoft.com/windows/wsl/install) (`wsl --install` in PowerShell), open the Linux terminal it gives you and paste the macOS and Linux command above. Install the agent CLIs and run the registration step below inside WSL too, because the Windows side cannot see them. The default Ubuntu in WSL is new enough; an older install needs the [Linux note](#linux-note).
 
