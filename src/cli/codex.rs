@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value};
@@ -9,7 +9,7 @@ use crate::cli::codex_stream::CodexTurnParser;
 use crate::cli::dialect::{block_entry, CliDialect, DialectTurn, SessionOrigin, TurnArgsInput};
 use crate::config::adapters::Dialect;
 use crate::policy::gate::{lock_record, GateRecord};
-use crate::policy::real_path;
+use crate::policy::canonical_path_key;
 use crate::util::is_record;
 
 const HOOK_TIMEOUT_SECONDS: u8 = 15;
@@ -235,7 +235,7 @@ fn stray_edit_path(update: &Value, cwd: &str, approved_patch_paths: &[String]) -
     // realPath reconciles the spellings (/var vs /private/var, /tmp vs /private/tmp): the hook's cwd is the physical getcwd while the lane keeps the logical one.
     let approved: HashSet<String> = approved_patch_paths
         .iter()
-        .map(|target| real_path(&resolve_path(cwd, target)))
+        .map(|target| canonical_path_key(cwd, target))
         .collect();
     let raw_paths = match update.get("rawInput") {
         Some(raw_input) if is_record(raw_input) => raw_input.get("paths"),
@@ -255,7 +255,7 @@ fn stray_edit_path(update: &Value, cwd: &str, approved_patch_paths: &[String]) -
                 "{id} (edit: a file_change carried no path to check against this turn's approved patches)"
             ));
         };
-        if !approved.contains(&real_path(&resolve_path(cwd, target_text))) {
+        if !approved.contains(&canonical_path_key(cwd, target_text)) {
             return Some(format!(
                 "{id} (edit: {target_text} is outside this turn's approved apply_patch paths)"
             ));
@@ -287,21 +287,6 @@ fn guarded_call(update: &Value) -> Option<GuardedCall> {
 struct GuardedCall {
     id: String,
     kind: String,
-}
-
-/// `path.resolve(cwd, target)`: an absolute target replaces cwd, then `.` and `..` fold lexically.
-fn resolve_path(cwd: &str, target: &str) -> String {
-    let mut resolved = PathBuf::new();
-    for component in Path::new(cwd).join(target).components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            other => resolved.push(other),
-        }
-    }
-    resolved.to_string_lossy().into_owned()
 }
 
 fn sessions_root() -> PathBuf {

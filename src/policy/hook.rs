@@ -45,7 +45,7 @@ fn socket_name(socket: &str) -> std::io::Result<Name<'_>> {
     let pipe = path
         .parent()
         .and_then(|parent| parent.file_name())
-        .unwrap_or_else(|| path.as_os_str());
+        .unwrap_or(path.as_os_str());
     pipe.to_ns_name::<GenericNamespaced>()
 }
 
