@@ -1073,9 +1073,9 @@ fn starts_a_home_path(rest: &str) -> bool {
 }
 
 /// The length of a home-dir variable that starts `target`: sh's $USERPROFILE and ${USERPROFILE},
-/// cmd's %USERPROFILE% and PowerShell's $env:USERPROFILE. cmd and PowerShell ignore the case.
+/// cmd's %USERPROFILE% and PowerShell's $env:USERPROFILE and ${env:USERPROFILE}. cmd and PowerShell ignore the case.
 fn userprofile_prefix_len(target: &str) -> Option<usize> {
-    ["$USERPROFILE", "${USERPROFILE}", "%USERPROFILE%", "$env:USERPROFILE"]
+    ["$USERPROFILE", "${USERPROFILE}", "%USERPROFILE%", "$env:USERPROFILE", "${env:USERPROFILE}"]
         .iter()
         .find_map(|prefix| {
             let head = target.get(..prefix.len())?;
@@ -2349,6 +2349,7 @@ mod tests {
             "type %userprofile%/.claude/settings.json",
             "Get-Content $env:USERPROFILE/.claude/settings.json",
             "Get-Content $Env:UserProfile/.claude/settings.json",
+            "Get-Content ${env:USERPROFILE}/.claude/settings.json",
         ] {
             let decision = decide_permission(&execute_request(command), &ctx());
             assert_eq!(decision.outcome, PermissionOutcome::Deny, "{command}");
