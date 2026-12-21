@@ -31,6 +31,12 @@ jobs:
           rustup target add "${{ matrix.target }}"
       - run: cargo test --locked
       - run: cargo build --release --locked --bin agent-sidekick --target ${{ matrix.target }}
+      - if: matrix.exe
+        shell: bash
+        run: |
+          if grep -aqi 'vcruntime140' "target/${{ matrix.target }}/release/agent-sidekick${{ matrix.exe }}"; then
+            echo "the exe imports VCRUNTIME140.dll"; exit 1
+          fi
       - run: cargo install cargo-license --locked --version 0.6.1
       - run: cargo license > THIRD-PARTY-LICENSES.txt
       - name: Package
