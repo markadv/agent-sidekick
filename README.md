@@ -46,7 +46,7 @@ You need the agent CLIs you want to use (`claude`, `codex`) on your `PATH`.
 
 **Download a prebuilt binary.** The command below fetches the [latest release](https://github.com/markadv/agent-sidekick/releases/latest), picks the file for your machine and puts `agent-sidekick` in `~/.local/bin`. Paste it into a terminal.
 
-*macOS and Linux* (Apple Silicon or Intel, arm64 or x86_64):
+*macOS and Linux* (Apple Silicon or Intel, arm64 or x86_64; the Linux files are static and need no particular glibc):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/markadv/agent-sidekick/main/install.sh | sh
@@ -54,7 +54,13 @@ curl -fsSL https://raw.githubusercontent.com/markadv/agent-sidekick/main/install
 
 It tells you if `~/.local/bin` is not on your `PATH` and what to run about it. You can read the script first: [`install.sh`](install.sh). It checks the download against the `.sha256` file from the same release, which catches a damaged download but would not catch a tampered release.
 
-*Windows*: there is no native Windows build, because the server uses Unix sockets. Install [WSL](https://learn.microsoft.com/windows/wsl/install) (`wsl --install` in PowerShell), open the Linux terminal it gives you and paste the macOS and Linux command above. Install the agent CLIs and run the registration step below inside WSL too, because the Windows side cannot see them. The default Ubuntu in WSL is new enough; an older install needs the [Linux note](#linux-note).
+*Windows* (open PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/markadv/agent-sidekick/main/install.ps1 | iex
+```
+
+It installs to `%LOCALAPPDATA%\Programs\agent-sidekick` and adds that folder to your user `PATH`; open a new terminal afterwards. You can read the script first: [`install.ps1`](install.ps1).
 
 You can also pick a file by hand from the release page. Each one has a matching `.sha256` to check it against.
 
@@ -106,10 +112,6 @@ Set `"verdict_ledger": true` in the settings file to track which finished result
 ## Herdr (optional)
 
 With the Herdr terminal manager and its `hc` command installed, each run also opens a watcher pane through `hc run`. Without `hc` on your `PATH` the watcher is skipped and the run goes on.
-
-## Linux note
-
-The Linux binaries are built on Ubuntu 24.04 and need glibc 2.39 or newer. On an older system, build from source.
 
 ## Develop
 

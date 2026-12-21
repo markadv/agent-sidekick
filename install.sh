@@ -10,8 +10,8 @@ tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$repo/releases/latest" | s
 arch=$(uname -m | sed 's/arm64/aarch64/')
 case "$(uname -s)" in
   Darwin) os=apple-darwin ;;
-  Linux) os=unknown-linux-gnu ;;
-  *) echo "Unsupported system: $(uname -s). Use macOS, Linux or WSL." >&2; exit 1 ;;
+  Linux) os=unknown-linux-musl ;;
+  *) echo "Unsupported system: $(uname -s). Use macOS or Linux; on Windows use install.ps1." >&2; exit 1 ;;
 esac
 
 name="agent-sidekick-$tag-$arch-$os"
@@ -32,6 +32,7 @@ install -m 755 "$tmp/$name/agent-sidekick" "$bindir/agent-sidekick"
 echo "Installed agent-sidekick $tag to $bindir"
 case ":$PATH:" in
   *":$bindir:"*) ;;
-  *) echo "Not on your PATH yet. Run this, then open a new terminal:"
-     echo "  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc" ;;
+  *) case "${SHELL:-}" in */zsh) rc=.zshrc ;; *) rc=.bashrc ;; esac
+     echo "Not on your PATH yet. Run this, then open a new terminal:"
+     echo "  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/$rc" ;;
 esac
