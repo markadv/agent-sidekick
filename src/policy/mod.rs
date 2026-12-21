@@ -1262,7 +1262,7 @@ fn posix_drive_path(target: &str) -> Option<String> {
         .strip_prefix("/cygdrive/")
         .or_else(|| target.strip_prefix("/mnt/"))
         .or_else(|| target.strip_prefix('/'))?;
-    let (drive, tail) = rest.split_once('/')?;
+    let (drive, tail) = rest.split_once('/').unwrap_or((rest, ""));
     let letter = drive.chars().next()?;
     if drive.len() != 1 || !letter.is_ascii_alphabetic() {
         return None;
@@ -1452,13 +1452,13 @@ mod tests {
     #[test]
     fn windows_posix_drive_spelling_resolves_to_a_windows_drive_path() {
         assert_eq!(super::resolve_windows_path("/c/x", Some(r"D:\base")), "C:/x");
+        assert_eq!(super::resolve_windows_path("x", Some("/c")), "C:/x");
     }
 
     #[cfg(windows)]
     #[test]
-    fn windows_non_drive_posix_spellings_are_not_drive_mapped() {
+    fn windows_posix_spellings_without_a_one_letter_drive_are_not_drive_mapped() {
         assert_eq!(super::resolve_windows_path("/cc/x", Some(r"D:\base")), "D:/cc/x");
-        assert_eq!(super::resolve_windows_path("/c", Some(r"D:\base")), "D:/c");
     }
 
     #[cfg(windows)]
