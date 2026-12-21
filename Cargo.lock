@@ -63,6 +63,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
+ "widestring",
  "windows-sys 0.101.0",
 ]
 

@@ -11,7 +11,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use interprocess::local_socket::tokio::prelude::*;
-use interprocess::local_socket::ListenerOptions;
 use rmcp::ServiceExt;
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -20,8 +19,8 @@ use tokio_util::sync::CancellationToken;
 use crate::config::roles::Roles;
 use crate::daemon::control::current_rss_bytes;
 use crate::daemon::{
-    dial, is_newer, lock_path, parse_first_line, prepare_socket_dir, socket_name, ControlRequest,
-    FirstLine, StatusReport, VERSION,
+    dial, is_newer, listen, lock_path, parse_first_line, prepare_socket_dir, socket_name,
+    ControlRequest, FirstLine, StatusReport, VERSION,
 };
 use crate::pool::Pool;
 use crate::runtime::{load_runtime, load_sidekick_config};
@@ -188,7 +187,7 @@ pub fn run_serve() -> i32 {
     // The tokio listener registers with the reactor, so it is made inside the runtime.
     let created = {
         let _enter = executor.enter();
-        ListenerOptions::new().name(name).create_tokio()
+        listen(name)
     };
     let listener = match created {
         Ok(listener) => listener,

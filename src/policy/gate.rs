@@ -1,4 +1,5 @@
 use crate::cli::claude_tools::claude_permission_request;
+use crate::daemon::listen;
 use crate::types::{
     BlockSeverity, PermissionDecision, PermissionOutcome, PermissionRequest,
     PermissionTool,
@@ -9,10 +10,7 @@ use indexmap::IndexSet;
 use interprocess::local_socket::GenericFilePath;
 #[cfg(windows)]
 use interprocess::local_socket::GenericNamespaced;
-use interprocess::local_socket::{
-    tokio::{prelude::*, Stream},
-    ListenerOptions,
-};
+use interprocess::local_socket::tokio::{prelude::*, Stream};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::fs;
@@ -207,7 +205,7 @@ pub async fn start_policy_gate(decide: GateDecide) -> Result<PolicyGate, String>
             return Err(error_message(err));
         }
     };
-    let listener = match ListenerOptions::new().name(name).create_tokio() {
+    let listener = match listen(name) {
         Ok(listener) => listener,
         Err(err) => {
             let _ = fs::remove_dir_all(&dir);
@@ -578,6 +576,10 @@ pub fn hook_settings(command: &str) -> String {
     .to_string()
 }
 
+#[cfg(all(test, windows))]
+#[path = "../../tests/support/pipe_access.rs"]
+mod pipe_access;
+
 #[cfg(test)]
 mod tests {
     use super::{start_policy_gate, GateCtx, GateDecide, GateDenial, PolicyGate};
@@ -703,6 +705,15 @@ mod tests {
             &serde_json::to_vec(&payload).expect("payload serializes"),
         )
         .await
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_policy_pipe_admits_only_the_first_instance_and_the_current_user() {
+        let _guard = env_guard().await;
+        let gate = open_gate().await;
+        super::pipe_access::assert_pipe_admits_only_current_user(&gate.socket_path);
+        gate.close();
     }
 
     #[tokio::test]
