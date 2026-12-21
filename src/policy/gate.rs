@@ -107,7 +107,9 @@ fn socket_dir_bases() -> Vec<String> {
     if let Ok(override_base) = std::env::var("AGENT_SIDEKICK_POLICY_DIR") {
         return vec![override_base];
     }
-    let mut bases = vec![std::env::temp_dir().to_string_lossy().into_owned()];
+    let bases = vec![std::env::temp_dir().to_string_lossy().into_owned()];
+    #[cfg(not(windows))]
+    let mut bases = bases;
     #[cfg(not(windows))]
     bases.push("/tmp".to_owned());
     bases
@@ -657,9 +659,11 @@ mod tests {
         let name = socket_path
             .to_ns_name::<GenericNamespaced>()
             .expect("socket path converts");
-        let mut stream = LocalSocketStream::connect(name)
+        let stream = LocalSocketStream::connect(name)
             .await
             .expect("client connects to the policy socket");
+        #[cfg(unix)]
+        let mut stream = stream;
         let mut writer = &stream;
         writer.write_all(payload).await.expect("payload writes");
         #[cfg(windows)]

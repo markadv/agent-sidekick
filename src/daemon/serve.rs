@@ -1,7 +1,9 @@
 //! `serve`: binds the socket, runs the pool, one MCP server per hello connection, answers
 //! control requests, drains and exits.
 
-use std::fs::{self, OpenOptions, TryLockError};
+#[cfg(unix)]
+use std::fs;
+use std::fs::{OpenOptions, TryLockError};
 #[cfg(unix)]
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -231,6 +233,7 @@ pub fn run_serve() -> i32 {
     executor.block_on(async move {
         let accept_stop = state.stop.child_token();
         let monitor_state = Arc::clone(&state);
+        #[cfg(unix)]
         let monitor_socket = socket.clone();
         let monitor_accept_stop = accept_stop.clone();
         let monitor = tokio::spawn(async move {

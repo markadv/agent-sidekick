@@ -1,15 +1,25 @@
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use tokio::time::sleep;
 
+#[cfg(unix)]
 use crate::agent_client::AgentClient;
+#[cfg(unix)]
 use crate::cli::resume::{create_cli_resume_client, CliResumeOptions};
+#[cfg(unix)]
 use crate::cli::resume_test_support::{fake_adapter, open_lane, policy_decide, EnvGuard};
+#[cfg(unix)]
 use crate::config::adapters::Dialect;
 
+#[cfg(unix)]
 fn read_pid(dir: &Path, name: &str) -> i32 {
     fs::read_to_string(dir.join(name))
         .expect("pid file reads")
@@ -18,6 +28,7 @@ fn read_pid(dir: &Path, name: &str) -> i32 {
         .expect("pid file carries a pid")
 }
 
+#[cfg(unix)]
 async fn wait_for_file(path: &Path, timeout: Duration) {
     let started = Instant::now();
     loop {
@@ -49,6 +60,7 @@ async fn wait_for_process_gone(pid: i32, attempts: usize, label: &str) {
     panic!("{label} process {pid} never exited");
 }
 
+#[cfg(unix)]
 async fn new_session(lane: &crate::cli::resume_test_support::Lane) -> String {
     lane.client
         .new_session(&lane.cwd())

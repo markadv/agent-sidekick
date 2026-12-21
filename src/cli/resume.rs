@@ -174,6 +174,7 @@ pub async fn create_cli_resume_client(
 
 impl CliResumeClient {
     #[cfg(test)]
+    #[cfg(unix)]
     pub fn tracked_pgids(&self) -> usize {
         lock_state(&self.state).pgids.len()
     }

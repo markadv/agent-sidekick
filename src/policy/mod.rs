@@ -978,7 +978,9 @@ mod tests {
     };
     use crate::types::{BlockSeverity, PermissionKind, PermissionOutcome, PermissionRequest};
     use fancy_regex::Regex;
-    use std::path::{Path, PathBuf};
+    #[cfg(unix)]
+    use std::path::Path;
+    use std::path::PathBuf;
     use std::time::Duration;
 
     fn base_request(kind: PermissionKind) -> PermissionRequest {
@@ -1062,6 +1064,7 @@ mod tests {
             self.0.to_string_lossy().into_owned()
         }
 
+        #[cfg(unix)]
         fn join(&self, child: &str) -> PathBuf {
             self.0.join(child)
         }
@@ -1073,6 +1076,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn path_string(path: &Path) -> String {
         path.to_string_lossy().into_owned()
     }
@@ -1397,10 +1401,12 @@ mod tests {
         assert_eq!(workspace_decision("rm -rf a~b/c", "/repo").outcome, PermissionOutcome::Approve);
     }
 
+    #[cfg(unix)]
     fn symlink(target: &str, link: &Path) {
         std::os::unix::fs::symlink(target, link).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_symlink_out_of_the_repo_is_caught_by_its_real_target() {
         let root = TempDir::new("symlink-out-of-repo");
@@ -1420,6 +1426,7 @@ mod tests {
         assert_eq!(stray_destructive_path("ls && rm -rf /usr/lib", Some("/repo")), Some("/usr/lib".to_owned()));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_missing_file_under_a_symlinked_directory_is_caught_by_the_links_real_target() {
         let root = TempDir::new("missing-under-symlink");
@@ -1447,6 +1454,7 @@ mod tests {
         assert_eq!(stray_destructive_path("rm -rf /var/folders/zz/x", Some("/repo")), Some("/var/folders/zz/x".to_owned()));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_dotdot_after_a_symlink_is_resolved_where_the_kernel_lands_it() {
         let root = TempDir::new("dotdot-after-symlink");
@@ -1458,6 +1466,7 @@ mod tests {
         assert_eq!(stray_destructive_path(&format!("rm -rf {root_text}/build/../dist"), Some(root_text.as_str())), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_dangling_symlink_is_checked_at_the_place_it_points_to() {
         let root = TempDir::new("dangling-symlink");
@@ -1468,6 +1477,7 @@ mod tests {
         assert_eq!(stray_destructive_path(&format!("truncate -s0 {}/in", root.string()), Some("/repo")), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_workspace_root_spelled_through_a_symlink_allows_new_files_at_its_real_place() {
         let root = TempDir::new("workspace-through-symlink");
@@ -1569,6 +1579,7 @@ mod tests {
         assert_eq!(decide_permission(&read_request(&["/repo/.git/hooks/post-commit"]), &ctx()).outcome, PermissionOutcome::Approve);
     }
 
+    #[cfg(unix)]
     #[test]
     fn writes_under_claude_personal_or_through_a_link_into_claude_are_denied() {
         let home = home();
@@ -1920,6 +1931,7 @@ mod tests {
         assert_eq!(decision.severity, Some(BlockSeverity::Soft));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_write_through_a_link_into_git_is_a_hard_deny() {
         let scratch = TempDir::new("write-through-git-link");
