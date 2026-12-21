@@ -254,3 +254,27 @@ async fn reset_removes_the_persisted_lane_entry() {
     .expect("lanes file is JSON");
     assert_eq!(persisted, json!({}));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abandoned_caller_keeps_a_concurrent_live_callers_claim() {
+    let turn = super::PendingTurn::new(false, None, false, String::new());
+    let live = tokio_util::sync::CancellationToken::new();
+    let abandoned = tokio_util::sync::CancellationToken::new();
+    let live_turn = Arc::clone(&turn);
+    let live_call = tokio::spawn(async move {
+        super::turn::mark_delivered_unless_abandoned(&live_turn, Some(&live)).await;
+    });
+    let abandoned_turn = Arc::clone(&turn);
+    let abandoned_signal = abandoned.clone();
+    let abandoned_call = tokio::spawn(async move {
+        super::turn::mark_delivered_unless_abandoned(&abandoned_turn, Some(&abandoned_signal)).await;
+    });
+    sleep(Duration::from_millis(5)).await;
+    abandoned.cancel();
+    abandoned_call.await.expect("abandoned call ends");
+    live_call.await.expect("live call ends");
+    assert!(
+        lock(&turn.state).claims > 0,
+        "the live caller received the result, so it must not be handed out again"
+    );
+}

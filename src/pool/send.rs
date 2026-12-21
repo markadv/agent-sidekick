@@ -222,8 +222,8 @@ impl Pool {
                     pending = Some(turn.clone());
                 } else if let Some((turn, result)) = lane.unclaimed.as_ref().filter(|_| !abandoned) {
                     let mut turn_state = lock(&turn.state);
-                    if !turn_state.delivered {
-                        turn_state.delivered = true;
+                    if turn_state.claims == 0 {
+                        turn_state.claims = 1;
                         drop(turn_state);
                         let result = result.clone();
                         lane.unclaimed = None;

@@ -701,14 +701,15 @@ pub(crate) async fn await_turn(
 /// read after the response is written, so a client that left before the result existed can still look served.
 const ABANDON_GRACE_MS: u64 = 50;
 
-/// Marks `turn` delivered at once, so no other wait or saved-result write takes it during the grace, and
-/// gives it back as unclaimed if the caller's `signal` fires within [`ABANDON_GRACE_MS`].
+/// Claims `turn` at once, so no other wait or saved-result write takes it during the grace, and gives
+/// this caller's claim back if its `signal` fires within [`ABANDON_GRACE_MS`]. A claim from a concurrent
+/// caller (send, wait and cancel can await one turn together) keeps the result delivered.
 pub(crate) async fn mark_delivered_unless_abandoned(turn: &Turn, signal: Option<&CancellationToken>) {
-    lock(&turn.state).delivered = true;
+    lock(&turn.state).claims += 1;
     if let Some(signal) = signal {
         let grace = Duration::from_millis(ABANDON_GRACE_MS);
         if tokio::time::timeout(grace, signal.cancelled()).await.is_ok() {
-            lock(&turn.state).delivered = false;
+            lock(&turn.state).claims -= 1;
         }
     }
 }

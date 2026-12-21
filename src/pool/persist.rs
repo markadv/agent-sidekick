@@ -83,7 +83,7 @@ impl Pool {
             .filter_map(|lane_ref| {
                 let lane = lock(lane_ref);
                 let (turn, result) = lane.unclaimed.as_ref()?;
-                if lock(&turn.state).delivered {
+                if lock(&turn.state).claims > 0 {
                     return None;
                 }
                 Some((persist_key(&lane.cwd, &lane.name), result.clone()))
