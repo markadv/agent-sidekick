@@ -29,6 +29,7 @@ use tokio::task::JoinHandle;
 const POLICY_DIR_PREFIX: &str = "agent-sidekick-policy-";
 const SOCKET_BASENAME: &str = "policy.sock";
 const SOCKET_PATH_MAX_BYTES: usize = 100;
+const POLICY_REQUEST_MAX_BYTES: u32 = 1024 * 1024;
 const HOOK_TIMEOUT: Duration = Duration::from_millis(10_000);
 
 pub type GateDecide = Arc<dyn Fn(&PermissionRequest, &GateCtx) -> PermissionDecision + Send + Sync>;
@@ -263,7 +264,7 @@ struct PendingUpdate {
     denial: Option<GateDenial>,
 }
 
-// The hook sends its stdin verbatim; the reply is always one verdict line —
+// The hook frames its stdin; the reply is always one verdict line —
 // the hook approves only on an explicit "allow", so a sidekick that dies
 // mid-flight can never fail open. Malformed input fails closed the same way.
 async fn answer_policy(
@@ -272,11 +273,23 @@ async fn answer_policy(
     dir: String,
     record: Arc<Mutex<GateRecord>>,
 ) {
-    let mut input_bytes = Vec::new();
+    let mut length_bytes = [0; 4];
     let mut reader = &stream;
-    if reader.read_to_end(&mut input_bytes).await.is_err() {
+    if reader.read_exact(&mut length_bytes).await.is_err() {
         return;
     }
+    let length = u32::from_be_bytes(length_bytes);
+    let input = if length > POLICY_REQUEST_MAX_BYTES {
+        Err(format!(
+            "policy request length {length} exceeds the {POLICY_REQUEST_MAX_BYTES}-byte limit"
+        ))
+    } else {
+        let mut input_bytes = vec![0; length as usize];
+        if reader.read_exact(&mut input_bytes).await.is_err() {
+            return;
+        }
+        Ok(input_bytes)
+    };
     let failed = |message: String| {
         let reason = format!("policy gate failed: {message}");
         (
@@ -284,8 +297,11 @@ async fn answer_policy(
             PendingUpdate::default(),
         )
     };
-    let (reply, update) = match serde_json::from_slice::<Value>(&input_bytes) {
-        Err(err) => failed(error_message(err)),
+    let input = input.and_then(|input_bytes| {
+        serde_json::from_slice::<Value>(&input_bytes).map_err(error_message)
+    });
+    let (reply, update) = match input {
+        Err(message) => failed(message),
         Ok(input) => {
             let tool_name = input
                 .get("tool_name")
@@ -464,9 +480,13 @@ async fn run_hook_command(command: &str, gate: &PolicyGate, cwd: &str, payload: 
     let (shell, flag) = ("sh", "-c");
     #[cfg(windows)]
     let (shell, flag) = ("cmd", "/C");
-    let spawned = Command::new(shell)
-        .arg(flag)
-        .arg(command)
+    let mut child_command = Command::new(shell);
+    child_command.arg(flag);
+    #[cfg(not(windows))]
+    child_command.arg(command);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::raw_arg(child_command.as_std_mut(), command);
+    let spawned = child_command
         .current_dir(cwd)
         .env("SIDEKICK_POLICY_SOCKET", &gate.socket_path)
         .stdin(Stdio::piped())
@@ -662,24 +682,12 @@ mod tests {
         let stream = LocalSocketStream::connect(name)
             .await
             .expect("client connects to the policy socket");
-        #[cfg(unix)]
-        let mut stream = stream;
         let mut writer = &stream;
+        writer
+            .write_all(&(payload.len() as u32).to_be_bytes())
+            .await
+            .expect("length prefix writes");
         writer.write_all(payload).await.expect("payload writes");
-        #[cfg(windows)]
-        writer.shutdown().await.expect("write half shuts down");
-        #[cfg(unix)]
-        {
-            match &mut stream {
-                LocalSocketStream::UdSocket(socket) => socket
-                    .inner_mut()
-                    .shutdown()
-                    .await
-                    .expect("write half shuts down"),
-                #[allow(unreachable_patterns)]
-                _ => unreachable!(),
-            }
-        }
         let mut reply = Vec::new();
         let mut reader = &stream;
         reader
@@ -695,6 +703,56 @@ mod tests {
             &serde_json::to_vec(&payload).expect("payload serializes"),
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn a_length_prefixed_request_gets_a_reply_without_closing_the_write_side() {
+        let _guard = env_guard().await;
+        let gate = open_gate().await;
+        let payload = serde_json::to_vec(&json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": "ls" },
+        }))
+        .expect("payload serializes");
+        #[cfg(not(windows))]
+        let name = gate
+            .socket_path
+            .as_str()
+            .to_fs_name::<GenericFilePath>()
+            .expect("socket path converts");
+        #[cfg(windows)]
+        let name = gate
+            .socket_path
+            .as_str()
+            .to_ns_name::<GenericNamespaced>()
+            .expect("socket path converts");
+        let stream = LocalSocketStream::connect(name)
+            .await
+            .expect("client connects to the policy socket");
+        let mut writer = &stream;
+        writer
+            .write_all(&(payload.len() as u32).to_be_bytes())
+            .await
+            .expect("length prefix writes");
+        writer.write_all(&payload).await.expect("payload writes");
+        let mut reader = &stream;
+        let mut reply = Vec::new();
+        let read = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            reader.read_to_end(&mut reply),
+        )
+        .await;
+        gate.close();
+        let read = read.expect("reply arrives without the client closing its write side");
+        read.expect("reply reads to EOF");
+        let verdict: Value = serde_json::from_slice(&reply).expect("verdict parses");
+        assert_eq!(
+            verdict
+                .get("hookSpecificOutput")
+                .and_then(|hook| hook.get("permissionDecision"))
+                .and_then(Value::as_str),
+            Some("allow")
+        );
     }
 
     #[tokio::test]
