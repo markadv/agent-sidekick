@@ -136,25 +136,6 @@ fn decide_permission_inner(req: &PermissionRequest, ctx: &PolicyContext<'_>) -> 
             BlockSeverity::Soft,
         );
     }
-    let mut inspected = req.paths.clone().unwrap_or_default();
-    inspected.extend(candidate_tokens(req.command.as_deref().unwrap_or("")));
-    if let Some(hit) = inspected
-        .iter()
-        .find(|target| is_drive_relative_shell_word(target))
-    {
-        return deny(
-            format!(
-                "names {hit}, a drive-relative path that resolves against a per-drive working directory the policy cannot see"
-            ),
-            BlockSeverity::Soft,
-        );
-    }
-    if unscannable_equals_word(req.command.as_deref().unwrap_or("")) {
-        return deny(
-            format!("a word with more than {MAX_SCANNABLE_EQUALS_SIGNS} '=' cannot be scanned for paths"),
-            BlockSeverity::Soft,
-        );
-    }
     let subject = req
         .command
         .clone()
@@ -198,6 +179,7 @@ fn decide_permission_inner(req: &PermissionRequest, ctx: &PolicyContext<'_>) -> 
             BlockSeverity::Hard,
         );
     }
+    let mut claude_config_hit: Option<String> = None;
     if matches!(req.kind, PermissionKind::Edit | PermissionKind::Execute) {
         let config_dirs = claude_config_dirs();
         let mut tokens = req.paths.clone().unwrap_or_default();
@@ -223,13 +205,7 @@ fn decide_permission_inner(req: &PermissionRequest, ctx: &PolicyContext<'_>) -> 
                 .iter()
                 .find(|hit| hit.1.contains(&ProtectedKind::ClaudeConfig))
             {
-                return deny(
-                    format!(
-                        "names {}, a protected path (~/.claude); ask the user to authorise it",
-                        hit.0
-                    ),
-                    BlockSeverity::Soft,
-                );
+                claude_config_hit = Some(hit.0.clone());
             }
         }
     }
@@ -260,6 +236,32 @@ fn decide_permission_inner(req: &PermissionRequest, ctx: &PolicyContext<'_>) -> 
                 BlockSeverity::Soft,
             );
         }
+    }
+    // Last, so a Hard deny (secrets, hooks, git push, …) is never downgraded to these Soft ones.
+    if let Some(hit) = claude_config_hit {
+        return deny(
+            format!("names {hit}, a protected path (~/.claude); ask the user to authorise it"),
+            BlockSeverity::Soft,
+        );
+    }
+    let mut inspected = req.paths.clone().unwrap_or_default();
+    inspected.extend(candidate_tokens(req.command.as_deref().unwrap_or("")));
+    if let Some(hit) = inspected
+        .iter()
+        .find(|target| is_drive_relative_shell_word(target))
+    {
+        return deny(
+            format!(
+                "names {hit}, a drive-relative path that resolves against a per-drive working directory the policy cannot see"
+            ),
+            BlockSeverity::Soft,
+        );
+    }
+    if unscannable_equals_word(req.command.as_deref().unwrap_or("")) {
+        return deny(
+            format!("a word with more than {MAX_SCANNABLE_EQUALS_SIGNS} '=' cannot be scanned for paths"),
+            BlockSeverity::Soft,
+        );
     }
     PermissionDecision {
         outcome: PermissionOutcome::Approve,
@@ -1468,6 +1470,14 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn windows_drive_relative_does_not_downgrade_a_git_push_hard_deny() {
+        let decision = decide_permission(&execute_request("cat C:foo; git push"), &ctx());
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        assert_eq!(decision.severity, Some(BlockSeverity::Hard));
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn windows_drive_relative_edit_is_denied_naming_the_spelling() {
         let cwd = format!(r"{}\repo", home());
         let mut request = edit_request(&[r"C:foo"]);
@@ -2205,6 +2215,29 @@ mod tests {
     #[test]
     fn git_hooks_hidden_after_nested_equals_signs_are_a_hard_deny() {
         let decision = decide_permission(&execute_request("x a=b=.git/hooks/x=y"), &ctx());
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        assert_eq!(decision.severity, Some(BlockSeverity::Hard));
+    }
+
+    #[test]
+    fn a_claude_config_path_does_not_downgrade_a_git_push_hard_deny() {
+        let decision = sandboxed_exec("cat ~/.claude/settings.json; git push", false);
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        assert_eq!(decision.severity, Some(BlockSeverity::Hard));
+    }
+
+    #[test]
+    fn an_unscannable_equals_word_does_not_downgrade_a_git_push_hard_deny() {
+        let command = format!("echo {}; git push", "=".repeat(17));
+        let decision = decide_permission(&execute_request(&command), &ctx());
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        assert_eq!(decision.severity, Some(BlockSeverity::Hard));
+    }
+
+    #[test]
+    fn an_unscannable_equals_word_does_not_downgrade_a_secret_hard_deny() {
+        let command = format!("echo {}; cat .env", "=".repeat(17));
+        let decision = decide_permission(&execute_request(&command), &ctx());
         assert_eq!(decision.outcome, PermissionOutcome::Deny);
         assert_eq!(decision.severity, Some(BlockSeverity::Hard));
     }
