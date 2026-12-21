@@ -149,6 +149,12 @@ fn decide_permission_inner(req: &PermissionRequest, ctx: &PolicyContext<'_>) -> 
             BlockSeverity::Soft,
         );
     }
+    if unscannable_equals_word(req.command.as_deref().unwrap_or("")) {
+        return deny(
+            format!("a word with more than {MAX_SCANNABLE_EQUALS_SIGNS} '=' cannot be scanned for paths"),
+            BlockSeverity::Soft,
+        );
+    }
     let subject = req
         .command
         .clone()
@@ -826,6 +832,14 @@ pub fn severity_of(subject: &str) -> BlockSeverity {
     }
 }
 
+const MAX_SCANNABLE_EQUALS_SIGNS: usize = 16;
+
+fn unscannable_equals_word(command: &str) -> bool {
+    split_on_separator_run(command, is_word_separator)
+        .iter()
+        .any(|word| word.matches('=').count() > MAX_SCANNABLE_EQUALS_SIGNS)
+}
+
 fn candidate_tokens(command: &str) -> Vec<String> {
     let mut tokens = split_on_separator_run(command, is_shell_separator);
     tokens.extend(
@@ -833,20 +847,17 @@ fn candidate_tokens(command: &str) -> Vec<String> {
             .iter()
             .map(|word| shell_joined_word_with(word, cfg!(windows))),
     );
-    // Only the tails after the first and the last `=`: every suffix would cost
-    // O(n^2) bytes in a token of n `=` signs, and these two still cover both the
-    // `--out=path` shape and the innermost value of a nested `a=b=c`.
+    // Every tail costs O(n^2) bytes in a token of n `=` signs, so the scan caps out at
+    // MAX_SCANNABLE_EQUALS_SIGNS tails per word — a word past the cap is denied unscannable
+    // in decide_permission_inner rather than scanned partially.
     let mut suffixes = Vec::new();
     for token in &tokens {
-        let first = token.find('=').map(|index| &token[index + 1..]);
-        let last = token.rfind('=').map(|index| &token[index + 1..]);
-        if let Some(suffix) = first {
-            if !suffix.is_empty() {
-                suffixes.push(suffix.to_owned());
-            }
+        if token.matches('=').count() > MAX_SCANNABLE_EQUALS_SIGNS {
+            continue;
         }
-        if let Some(suffix) = last {
-            if !suffix.is_empty() && last != first {
+        for (index, _) in token.match_indices('=') {
+            let suffix = &token[index + 1..];
+            if !suffix.is_empty() {
                 suffixes.push(suffix.to_owned());
             }
         }
@@ -1079,11 +1090,19 @@ pub fn is_drive_relative(target: &str) -> bool {
 }
 
 // Git Bash spells `C:foo` as `C\:foo`, so a shell word is drive-relative when its kept
-// spelling is, or its stripped spelling is while the kept spelling has no root — a rooted
-// literal like `C:\Users` keeps `\` as a separator and must not be caught by the strip.
+// spelling is, or its stripped spelling is while the kept spelling is not a drive-absolute
+// literal — `C:\Users` keeps `\` as a separator and must not be caught by the strip, but
+// `\C:foo` has a root without a drive and Git Bash reads it as `C:foo`.
 fn is_drive_relative_shell_word(token: &str) -> bool {
     is_drive_relative(token)
-        || (is_drive_relative(&shell_joined_word(token)) && !std::path::Path::new(token).has_root())
+        || (is_drive_relative(&shell_joined_word(token)) && !is_drive_absolute_spelling(token))
+}
+
+fn is_drive_absolute_spelling(token: &str) -> bool {
+    let mut characters = token.chars();
+    matches!(characters.next(), Some(character) if character.is_ascii_alphabetic())
+        && matches!(characters.next(), Some(':'))
+        && matches!(characters.next(), Some('\\') | Some('/'))
 }
 
 #[cfg(not(windows))]
@@ -1482,6 +1501,20 @@ mod tests {
             "{}",
             decision.reason
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_root_relative_backslash_then_drive_relative_is_denied() {
+        let decision = sandboxed_exec("cat \\C:foo", false);
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_root_relative_backslash_then_escaped_drive_relative_is_denied() {
+        let decision = sandboxed_exec("cat \\C\\:foo", false);
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
     }
 
     #[cfg(windows)]
@@ -2158,14 +2191,29 @@ mod tests {
             };
             let start = std::time::Instant::now();
             let decision = decide_permission(&execute_request(&command), &context);
-            sender.send((start.elapsed(), decision.outcome)).unwrap();
+            sender.send((start.elapsed(), decision)).unwrap();
         });
-        let (elapsed, outcome) = receiver
+        let (elapsed, decision) = receiver
             .recv_timeout(Duration::from_secs(4))
             .expect("pathological equals sign token timed out");
         worker.join().unwrap();
-        assert_eq!(outcome, PermissionOutcome::Approve);
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        assert_eq!(decision.severity, Some(BlockSeverity::Soft));
         assert!(elapsed < Duration::from_millis(3_500), "{elapsed:?}");
+    }
+
+    #[test]
+    fn git_hooks_hidden_after_nested_equals_signs_are_a_hard_deny() {
+        let decision = decide_permission(&execute_request("x a=b=.git/hooks/x=y"), &ctx());
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        assert_eq!(decision.severity, Some(BlockSeverity::Hard));
+    }
+
+    #[test]
+    fn claude_settings_hidden_after_nested_equals_signs_are_denied_in_a_lane_without_a_write_sandbox(
+    ) {
+        let decision = sandboxed_exec("x a=b=~/.claude/settings.json=y", false);
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
     }
 
     #[test]
@@ -2487,7 +2535,7 @@ mod tests {
     }
 
     #[test]
-    fn candidate_tokens_include_the_tails_after_the_first_and_last_equals_sign() {
+    fn candidate_tokens_include_every_equals_sign_tail_within_the_scan_cap() {
         let tokens = super::candidate_tokens(r"x --out=C:..\.git\hooks\post-commit");
         assert!(
             tokens.iter().any(|token| token == r"C:..\.git\hooks\post-commit"),
