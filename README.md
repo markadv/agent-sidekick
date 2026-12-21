@@ -52,7 +52,7 @@ You need the agent CLIs you want to use (`claude`, `codex`) on your `PATH`.
 curl -fsSL https://raw.githubusercontent.com/markadv/agent-sidekick/main/install.sh | sh
 ```
 
-It tells you if `~/.local/bin` is not on your `PATH` and what to run about it. You can read the script first: [`install.sh`](install.sh).
+It tells you if `~/.local/bin` is not on your `PATH` and what to run about it. You can read the script first: [`install.sh`](install.sh). It checks the download against the `.sha256` file from the same release, which catches a damaged download but would not catch a tampered release.
 
 *Windows*: there is no native Windows build, because the server uses Unix sockets. Install [WSL](https://learn.microsoft.com/windows/wsl/install) (`wsl --install` in PowerShell), open the Linux terminal it gives you and paste the macOS and Linux command above. Install the agent CLIs and run the registration step below inside WSL too, because the Windows side cannot see them. The default Ubuntu in WSL is new enough; an older install needs the [Linux note](#linux-note).
 
