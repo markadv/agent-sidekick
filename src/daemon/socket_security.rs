@@ -32,14 +32,14 @@ pub(crate) fn listen(name: Name<'_>) -> io::Result<Listener> {
 }
 
 #[cfg(windows)]
-fn process_user_sid(process: windows_sys::Win32::Foundation::HANDLE) -> io::Result<String> {
+pub(crate) fn current_user_sid() -> io::Result<String> {
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
-    use windows_sys::Win32::System::Threading::OpenProcessToken;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     let mut token: HANDLE = null_mut();
-    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
         return Err(io::Error::last_os_error());
     }
     let mut size = 0u32;
@@ -91,10 +91,4 @@ fn sid_string(sid: windows_sys::Win32::Security::PSID) -> io::Result<String> {
     let sid = unsafe { U16CStr::from_ptr_str(text) }.to_string_lossy();
     unsafe { LocalFree(text.cast()) };
     Ok(sid)
-}
-
-#[cfg(windows)]
-pub(crate) fn current_user_sid() -> io::Result<String> {
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    process_user_sid(unsafe { GetCurrentProcess() })
 }
