@@ -44,7 +44,7 @@ A **lane** is one long-lived conversation with one agent in one folder. Send to 
 
 You need the agent CLIs you want to use (`claude`, `codex`) on your `PATH`.
 
-**Download a prebuilt binary.** The command below fetches the [latest release](https://github.com/markadv/agent-sidekick/releases/latest), picks the file for your machine and puts `agent-sidekick` in `~/.local/bin`. Paste it into a terminal.
+**Download a prebuilt binary.** The command below fetches the [latest release](https://github.com/markadv/agent-sidekick/releases/latest), picks the file for your machine and installs `agent-sidekick`. Paste it into a terminal.
 
 *macOS and Linux* (Apple Silicon or Intel, arm64 or x86_64; the Linux files are static and need no particular glibc):
 
@@ -52,7 +52,7 @@ You need the agent CLIs you want to use (`claude`, `codex`) on your `PATH`.
 curl -fsSL https://raw.githubusercontent.com/markadv/agent-sidekick/main/install.sh | sh
 ```
 
-It tells you if `~/.local/bin` is not on your `PATH` and what to run about it. You can read the script first: [`install.sh`](install.sh). It checks the download against the `.sha256` file from the same release, which catches a damaged download but would not catch a tampered release.
+It installs to `~/.local/bin` and tells you if that is not on your `PATH` and what to run about it. You can read the script first: [`install.sh`](install.sh). It checks the download against the `.sha256` file from the same release, which catches a damaged download but would not catch a tampered release.
 
 *Windows* (open PowerShell):
 
@@ -60,7 +60,7 @@ It tells you if `~/.local/bin` is not on your `PATH` and what to run about it. Y
 irm https://raw.githubusercontent.com/markadv/agent-sidekick/main/install.ps1 | iex
 ```
 
-It installs to `%LOCALAPPDATA%\Programs\agent-sidekick` and adds that folder to your user `PATH`; open a new terminal afterwards. You can read the script first: [`install.ps1`](install.ps1).
+It installs to `%LOCALAPPDATA%\Programs\agent-sidekick` and adds that folder to your user `PATH`; open a new terminal afterwards. Close any running agent that uses the sidekick before updating, because Windows locks a running program. You can read the script first: [`install.ps1`](install.ps1).
 
 You can also pick a file by hand from the release page. Each one has a matching `.sha256` to check it against.
 

@@ -32,7 +32,7 @@ install -m 755 "$tmp/$name/agent-sidekick" "$bindir/agent-sidekick"
 echo "Installed agent-sidekick $tag to $bindir"
 case ":$PATH:" in
   *":$bindir:"*) ;;
-  *) case "${SHELL:-}" in */zsh) rc=.zshrc ;; *) rc=.bashrc ;; esac
+  *) case "${SHELL:-}" in */zsh) rc=.zshrc ;; *) if [ "$(uname -s)" = Darwin ]; then rc=.bash_profile; else rc=.bashrc; fi ;; esac
      echo "Not on your PATH yet. Run this, then open a new terminal:"
      echo "  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/$rc" ;;
 esac
