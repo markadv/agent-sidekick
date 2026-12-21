@@ -845,6 +845,36 @@ mod tests {
         assert!(decision.reason.contains(".claude/settings.json"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_patch_path_that_reaches_git_hooks_through_a_symlink_is_denied_without_a_cwd() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-sidekick-gate-symlink-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git/x")).expect("git dir");
+        std::os::unix::fs::symlink(root.join(".git/x"), root.join("sub")).expect("symlink");
+        let target = root.join("sub/../hooks/post-commit");
+        let line = format!("*** Add File: {}", target.to_string_lossy());
+        let request = claude_permission_request(
+            "apply_patch",
+            &json!({ "command": patch(&[&line, "+x"]) }),
+            None,
+        );
+        let decision = decide_permission(
+            &request,
+            &PolicyContext {
+                extra_deny: &[],
+                workspace_root: None,
+                socket_dir: None,
+                write_sandboxed: false,
+            },
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+    }
+
     #[test]
     fn a_move_to_path_into_git_hooks_is_denied() {
         let decision = decide(&patch(&[

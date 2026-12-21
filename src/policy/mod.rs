@@ -136,6 +136,16 @@ fn decide_permission_inner(req: &PermissionRequest, ctx: &PolicyContext<'_>) -> 
             BlockSeverity::Soft,
         );
     }
+    let mut inspected = req.paths.clone().unwrap_or_default();
+    inspected.extend(candidate_tokens(req.command.as_deref().unwrap_or("")));
+    if let Some(hit) = inspected.iter().find(|target| is_drive_relative(target)) {
+        return deny(
+            format!(
+                "names {hit}, a drive-relative path that resolves against a per-drive working directory the policy cannot see"
+            ),
+            BlockSeverity::Soft,
+        );
+    }
     let subject = req
         .command
         .clone()
@@ -180,12 +190,13 @@ fn decide_permission_inner(req: &PermissionRequest, ctx: &PolicyContext<'_>) -> 
         );
     }
     if matches!(req.kind, PermissionKind::Edit | PermissionKind::Execute) {
+        let config_dirs = claude_config_dirs();
         let mut tokens = req.paths.clone().unwrap_or_default();
         tokens.extend(candidate_tokens(req.command.as_deref().unwrap_or("")));
         let hits: Vec<(String, Vec<ProtectedKind>)> = tokens
             .into_iter()
             .filter_map(|token| {
-                let kinds = protected_kinds_in_any_dir(&token, req.dirs.as_deref());
+                let kinds = protected_kinds_in_any_dir(&token, req.dirs.as_deref(), &config_dirs);
                 (!kinds.is_empty()).then_some((token, kinds))
             })
             .collect();
@@ -660,13 +671,19 @@ fn link_target(target: &str) -> Option<String> {
         .map(|target| target.to_string_lossy().into_owned())
 }
 
-fn protected_kinds_in_any_dir(token: &str, dirs: Option<&[String]>) -> Vec<ProtectedKind> {
+fn protected_kinds_in_any_dir(
+    token: &str,
+    dirs: Option<&[String]>,
+    config_dirs: &[String],
+) -> Vec<ProtectedKind> {
     match dirs {
         Some(dirs) if !dirs.is_empty() => dirs
             .iter()
-            .filter_map(|dir| protected_kind(token, Some(dir)))
+            .filter_map(|dir| protected_kind_in(token, Some(dir), config_dirs))
             .collect(),
-        _ => protected_kind(token, None).into_iter().collect(),
+        _ => protected_kind_in(token, None, config_dirs)
+            .into_iter()
+            .collect(),
     }
 }
 
@@ -701,7 +718,16 @@ fn claude_config_dirs() -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
 pub fn protected_kind(target: &str, cwd: Option<&str>) -> Option<ProtectedKind> {
+    protected_kind_in(target, cwd, &claude_config_dirs())
+}
+
+fn protected_kind_in(
+    target: &str,
+    cwd: Option<&str>,
+    config_dirs: &[String],
+) -> Option<ProtectedKind> {
     let home = home_dir();
     let mut spelled = target.to_owned();
     if is_home_prefixed(&spelled) {
@@ -760,13 +786,13 @@ pub fn protected_kind(target: &str, cwd: Option<&str>) -> Option<ProtectedKind> 
         }
     }
     #[cfg(not(windows))]
-    let in_config_dir = claude_config_dirs().iter().any(|dir| {
+    let in_config_dir = config_dirs.iter().any(|dir| {
         spellings
             .iter()
             .any(|each| each == dir || each.starts_with(&format!("{dir}/")))
     });
     #[cfg(windows)]
-    let in_config_dir = claude_config_dirs().iter().any(|dir| {
+    let in_config_dir = config_dirs.iter().any(|dir| {
         spellings.iter().any(|each| {
             let each = comparison_key(each);
             let dir = comparison_key(dir);
@@ -784,9 +810,12 @@ pub fn severity_of(subject: &str) -> BlockSeverity {
                 .iter()
                 .any(|pattern| matches_fail_closed(pattern, spelling))
         })
-        || candidate_tokens(subject)
-            .iter()
-            .any(|token| protected_kind(token, None) == Some(ProtectedKind::GitHooks));
+        || {
+            let config_dirs = claude_config_dirs();
+            candidate_tokens(subject).iter().any(|token| {
+                protected_kind_in(token, None, &config_dirs) == Some(ProtectedKind::GitHooks)
+            })
+        };
     if hard {
         BlockSeverity::Hard
     } else {
@@ -990,8 +1019,20 @@ pub fn is_absolute_path(target: &str) -> bool {
 
 #[cfg(windows)]
 pub fn is_absolute_path(target: &str) -> bool {
+    Path::new(target).has_root()
+}
+
+#[cfg(not(windows))]
+pub fn is_drive_relative(_target: &str) -> bool {
+    false
+}
+
+/// A drive prefix with no root (`C:foo`) resolves against the per-drive working directory,
+/// which the policy cannot observe, so it is never a usable absolute spelling.
+#[cfg(windows)]
+pub fn is_drive_relative(target: &str) -> bool {
     let path = Path::new(target);
-    path.has_root() || matches!(path.components().next(), Some(Component::Prefix(_)))
+    !path.has_root() && matches!(path.components().next(), Some(Component::Prefix(_)))
 }
 
 #[cfg(not(windows))]
@@ -1140,12 +1181,34 @@ pub fn resolve_path_from(cwd: &str, target: &str) -> String {
 
 #[cfg(windows)]
 fn resolve_windows_path(target: &str, cwd: Option<&str>) -> String {
-    let mut resolved = std::env::current_dir().unwrap_or_default();
-    if let Some(cwd) = cwd {
-        resolved.push(cwd);
+    let target_path = Path::new(target);
+    let has_prefix = matches!(target_path.components().next(), Some(Component::Prefix(_)));
+    if target_path.has_root() && has_prefix {
+        return normalize_path(target);
     }
-    resolved.push(target);
-    normalize_path(&resolved.to_string_lossy())
+    if target_path.has_root() {
+        let mut resolved = std::env::current_dir().unwrap_or_default();
+        if let Some(cwd) = cwd {
+            resolved.push(cwd);
+        }
+        resolved.push(target);
+        return normalize_path(&resolved.to_string_lossy());
+    }
+    // A drive-relative target (`C:..\x`) is joined with its prefix as an inert segment of its
+    // own, so the `..`s fold inside the base hierarchy instead of escaping into per-drive
+    // ambient state. Without the separator the prefix would glue onto the first component.
+    let base = match cwd {
+        Some(base) => resolve_windows_path(base, None),
+        None => normalize_path(&std::env::current_dir().unwrap_or_default().to_string_lossy()),
+    };
+    let target_text = match target_path.components().next() {
+        Some(Component::Prefix(prefix)) => {
+            let rest = &target[prefix.as_os_str().len()..];
+            format!("{}/{rest}", prefix.as_os_str().to_string_lossy())
+        }
+        _ => target.to_owned(),
+    };
+    normalize_path(&format!("{base}/{target_text}"))
 }
 
 pub fn canonical_path_key(cwd: &str, target: &str) -> String {
@@ -1325,6 +1388,27 @@ mod tests {
         let target = format!(r"{}\Documents/../.claude/settings.json", home());
         let decision = decide_permission(&edit_request(&[target.as_str()]), &ctx());
         assert_eq!(decision.outcome, PermissionOutcome::Deny);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_relative_claude_settings_path_is_denied() {
+        let cwd = format!(r"{}\repo", home());
+        let mut request = edit_request(&[r"C:..\..\.claude\settings.json"]);
+        request.dirs = Some(vec![cwd]);
+        let decision = decide_permission(&request, &ctx());
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_relative_edit_is_denied_naming_the_spelling() {
+        let cwd = format!(r"{}\repo", home());
+        let mut request = edit_request(&[r"C:foo"]);
+        request.dirs = Some(vec![cwd]);
+        let decision = decide_permission(&request, &ctx());
+        assert_eq!(decision.outcome, PermissionOutcome::Deny);
+        assert!(decision.reason.contains("C:foo"), "{}", decision.reason);
     }
 
     struct TempDir(PathBuf);
@@ -2193,9 +2277,32 @@ mod tests {
         a_sandboxed_lane_whose_workspace_is_the_home_dir_keeps_the_config_rule,
         home()
     );
+    #[cfg(not(windows))]
+    fn filesystem_root() -> String {
+        "/".to_owned()
+    }
+
+    // Windows has no single filesystem root: each drive has its own, and `/` resolves against
+    // the process drive, which need not be home's. The workspace this test means is the root
+    // of the drive the config directory lives on.
+    #[cfg(windows)]
+    fn filesystem_root() -> String {
+        let home = home();
+        let mut root = std::path::PathBuf::new();
+        for component in std::path::Path::new(&home).components() {
+            match component {
+                std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                    root.push(component.as_os_str())
+                }
+                _ => break,
+            }
+        }
+        root.to_string_lossy().into_owned()
+    }
+
     workspace_overlap_case!(
         a_sandboxed_lane_whose_workspace_is_the_filesystem_root_keeps_the_config_rule,
-        "/".to_owned()
+        filesystem_root()
     );
 
     #[test]

@@ -1,4 +1,4 @@
-use crate::policy::{is_absolute_path, resolve_path, resolve_path_from};
+use crate::policy::{is_absolute_path, is_drive_relative, resolve_path_from};
 
 pub fn apply_patch_paths(patch: &str) -> Vec<String> {
     let mut paths = Vec::new();
@@ -41,13 +41,15 @@ pub fn apply_patch_paths(patch: &str) -> Vec<String> {
 
 pub fn resolved_patch_paths(patch: &str, cwd: Option<&str>) -> Vec<String> {
     let paths = apply_patch_paths(patch);
-    if cwd.is_none() && paths.iter().any(|target| !is_absolute_path(target)) {
+    if paths.iter().any(|target| is_drive_relative(target))
+        || (cwd.is_none() && paths.iter().any(|target| !is_absolute_path(target)))
+    {
         return Vec::new();
     }
     paths
         .into_iter()
         .map(|target| match cwd {
-            None => resolve_path(&target),
+            None => target,
             Some(base) => resolve_path_from(base, &target),
         })
         .collect()
@@ -63,20 +65,32 @@ mod tests {
 
     #[test]
     fn an_apply_patch_approved_twice_and_a_file_change_on_its_path_keeps_the_lane() {
+        #[cfg(not(windows))]
+        let (root, expected) = ("/repo", "/repo/a.txt");
+        #[cfg(windows)]
+        let (root, expected) = (r"C:\repo", "C:/repo/a.txt");
         let patch = add_file_patch("a.txt");
         assert_eq!(apply_patch_paths(&patch), vec![String::from("a.txt")]);
         assert_eq!(
-            resolved_patch_paths(&patch, Some("/repo")),
-            vec![String::from("/repo/a.txt")]
+            resolved_patch_paths(&patch, Some(root)),
+            vec![String::from(expected)]
         );
     }
 
     #[test]
     fn a_file_change_on_a_path_no_apply_patch_approved_closes_the_lane_naming_it() {
-        let approved = resolved_patch_paths(&add_file_patch("a.txt"), Some("/repo"));
-        let changed = resolved_patch_paths(&add_file_patch("b.txt"), Some("/repo"));
-        assert_eq!(approved, vec![String::from("/repo/a.txt")]);
-        assert_eq!(changed, vec![String::from("/repo/b.txt")]);
+        #[cfg(not(windows))]
+        let root = "/repo";
+        #[cfg(windows)]
+        let root = r"C:\repo";
+        #[cfg(not(windows))]
+        let (expected_a, expected_b) = ("/repo/a.txt", "/repo/b.txt");
+        #[cfg(windows)]
+        let (expected_a, expected_b) = ("C:/repo/a.txt", "C:/repo/b.txt");
+        let approved = resolved_patch_paths(&add_file_patch("a.txt"), Some(root));
+        let changed = resolved_patch_paths(&add_file_patch("b.txt"), Some(root));
+        assert_eq!(approved, vec![String::from(expected_a)]);
+        assert_eq!(changed, vec![String::from(expected_b)]);
     }
 
     #[test]
