@@ -96,6 +96,8 @@ Settings load from `~/.config/agent-sidekick.json`, or the path in `AGENT_SIDEKI
 | `AGENT_SIDEKICK_BRIEF_FILE` | Path of a brief file. Executor sends get a line telling the agent to read it; the contents are not inserted, and review roles, review lanes and ordinary Claude-adapter sends get no such line |
 | `AGENT_SIDEKICK_EVENTS_LOG` | Where run events are logged |
 
+Set `"verdict_ledger": true` in the settings file to track which finished results you have not judged yet: `agent_send`, `agent_wait` and `agent_status` results then list those lanes under `verdict_owed`. It is off by default.
+
 ## Herdr (optional)
 
 With the Herdr terminal manager and its `hc` command installed, each run also opens a watcher pane through `hc run`. Without `hc` on your `PATH` the watcher is skipped and the run goes on.
