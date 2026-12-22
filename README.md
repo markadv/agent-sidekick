@@ -35,14 +35,42 @@ A **lane** is one long-lived conversation with one agent in one folder. Send to 
 
 ## Built in
 
-- **Two adapters out of the box.** Codex and Claude Code, each driven through its own command line with session resume. To use others, point `AGENT_SIDEKICK_ADAPTERS_FILE` at your own list; it replaces the built-in one, so keep `codex` and `claude` in it if you still want them. The shipped lists are in `config/`.
+- **Five agents out of the box.** Codex, Claude Code, Devin, OpenCode and Pi, each tested live; see [Tested agents](#tested-agents). To use others, point `AGENT_SIDEKICK_ADAPTERS_FILE` at your own list; it replaces the built-in one, so keep the entries you still want. The shipped lists are in `config/`.
 - **Roles with fallbacks.** `config/agent-roles.json` maps a role to an ordered list of adapters. When the first one reports a usage limit, the next one takes the job.
 - **A command policy.** Every shell command the second agent wants to run passes through a hook that blocks destructive ones and reports each block back to you through `agent_status`.
 - **One shared daemon.** Many MCP clients connect to a single background server, which exits by itself after 15 idle minutes.
 
+## Tested agents
+
+Each agent ran the same six live checks: edit a file, run a command, remember the previous turn, stop when cancelled, have a `git push` refused by the sidekick, and keep its context after a restart.
+
+| Agent | Version | Tested on | Date | Result | Known limits |
+| --- | --- | --- | --- | --- | --- |
+| Codex | 0.163.0 | macOS 27.2.1 | 2026-12-22 | Proven, 6 of 6 | None found |
+| Claude Code | 2.1.355 | macOS 27.2.1 | 2026-12-22 | Proven, 6 of 6 | None found |
+| Devin | 3000.18.2 | Ubuntu 26.04.1 | 2026-12-22 | Proven, 6 of 6 | Tested only with an SWE-2.1 model |
+| OpenCode | 1.19.6 | Ubuntu 26.04.1 | 2026-12-22 | Proven, 6 of 6 | See below. Tested with its free model `big-pickle` |
+| Pi | 1.11.0, with `pi-acp` 0.0.36 | Ubuntu 26.04.1 | 2026-12-22 | Proven, 6 of 6 | Needs our extension. Tested with a DeepSeek key |
+| DeepSeek Harness | 0.3.0-rc.4 | Ubuntu 26.04.1 | 2026-12-22 | **Not safe yet**, 5 of 6 | Runs `git push` without asking, so the sidekick cannot refuse it. Not in the built-in list |
+
+**Pi** never asks for permission by itself. Install both packages, then the extension that asks the sidekick before each tool runs:
+
+```sh
+npm install -g @earendil-works/pi-coding-agent pi-acp
+mkdir -p ~/.pi/agent/extensions && agent-sidekick pi-extension > ~/.pi/agent/extensions/agent-sidekick.ts
+```
+
+Without the extension the sidekick refuses to open a Pi lane.
+
+**OpenCode** runs commands without asking by default. The built-in entry sets `OPENCODE_PERMISSION` so that it asks before shell commands and edits. The sidekick does not check this when a lane opens, so keep that variable if you write your own entry, and do not give an OpenCode agent looser permissions in its own settings.
+
+The command policy reads each command as text. It stops mistakes, not an agent that hides a path or a command on purpose, for example inside a shell variable.
+
+**Not tested yet:** Kiro, Gemini CLI, Copilot, Cursor, Qwen Code, Goose, Factory Droid, Amp, Kimi Code, Kilo, Cline, Mistral Vibe, Grok Build, Junie, Auggie and Antigravity.
+
 ## Install
 
-You need the agent CLIs you want to use (`claude`, `codex`) on your `PATH`.
+You need the agent CLIs you want to use (`codex`, `claude`, `devin`, `opencode` or `pi-acp`) on your `PATH`.
 
 **Download a prebuilt binary.** The command below fetches the [latest release](https://github.com/markadv/agent-sidekick/releases/latest), picks the file for your machine and installs `agent-sidekick`. Paste it into a terminal.
 
