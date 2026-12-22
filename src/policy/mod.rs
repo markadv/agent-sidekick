@@ -80,7 +80,7 @@ static SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"(\.env|\.env\.)",
         r"id_(rsa|ed25519)",
         r"\.ssh[\\/]",
-        r"secrets?[\\/]",
+        r"secrets?(?:/|\\(?:[\w.%$*-]{2}|$))|[\\/]secrets?\\",
         r"credentials?",
         r"secret[^/]{0,200}\.(json|ya?ml)",
         r"[^/]{0,200}key[^/]{0,200}\.(pem|key)",
@@ -965,12 +965,14 @@ const SECRET_NAMES: [&str; 8] = [
     ".env", "id_rsa", "id_ed25519", ".ssh", "secrets", "credentials", "passwd", "shadow",
 ];
 
-/// The command as written, without quotes and backslashes (`.e''nv`, `.e\nv` are `.env` to
-/// the shell), and each glob word with its secret-name matches filled in (`.en?` is `.env`).
+/// The command as written, the shell spelling without quotes and backslashes (`.e''nv`,
+/// `.e\nv` are `.env` to the shell), the Windows spelling without quotes, and each glob word
+/// with its secret-name matches filled in (`.en?` is `.env`).
 /// A variable spelling (`f=.en; cat ${f}v`) stays out of reach of any text scan.
 fn command_secret_spellings(command: &str) -> Vec<String> {
     let scrubbed = without_exclusion_globs(&without_data_heredocs(command));
     let unquoted = shell_joined_word(&scrubbed);
+    let windows_unquoted = shell_joined_word_with(&scrubbed, true);
     let globs_filled = unquoted
         .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>' | '='))
         .filter(|word| word.contains(['*', '?', '[']))
@@ -982,7 +984,7 @@ fn command_secret_spellings(command: &str) -> Vec<String> {
         })
         .collect::<Vec<_>>()
         .join(" ");
-    vec![scrubbed, unquoted, globs_filled]
+    vec![scrubbed, unquoted, windows_unquoted, globs_filled]
 }
 
 /// The secret name a glob segment can match, if it has at least two literal characters:
@@ -1712,6 +1714,10 @@ mod tests {
     fn exec_touching_key_credential_secret_paths_is_denied() {
         for command in [
             "cat ~/.ssh/id_ed25519",
+            "cat secrets/x",
+            r"type secrets\token.txt",
+            r"dir secrets\",
+            r"dir C:\a\secrets\ /b",
             "cat deploy/secrets/db.json",
             "cat prod-secret.yaml",
             "cat tls/server-key.pem",
@@ -1780,6 +1786,38 @@ mod tests {
             assert_eq!(execute_outcome(command), PermissionOutcome::Deny, "{command}");
             assert_eq!(severity_of(command), BlockSeverity::Hard, "{command}");
         }
+    }
+
+    #[test]
+    fn regex_escapes_after_a_secret_word_are_not_windows_paths() {
+        for command in [
+            r"grep 'secret\|token' src",
+            r"cat secret\ file",
+            r"grep 'secret\b'",
+        ] {
+            assert_eq!(execute_outcome(command), PermissionOutcome::Approve, "{command}");
+            assert_eq!(severity_of(command), BlockSeverity::Soft, "{command}");
+        }
+    }
+
+    #[test]
+    fn windows_secret_paths_with_interleaved_quotes_are_denied() {
+        for command in [
+            r#"type C:\Users\u\.ssh"\config""#,
+            r#"type C:\a\secrets"\token.txt""#,
+            r#"type C:\Users\u\.config\devin"\config.json""#,
+            r#"type C:\etc"\passwd""#,
+        ] {
+            assert_eq!(execute_outcome(command), PermissionOutcome::Deny, "{command}");
+            assert_eq!(severity_of(command), BlockSeverity::Hard, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_trailing_windows_separator_still_names_a_secret_directory() {
+        let command = r"dir C:\a\secrets\";
+        assert_eq!(execute_outcome(command), PermissionOutcome::Deny);
+        assert_eq!(severity_of(command), BlockSeverity::Hard);
     }
 
     #[test]
@@ -1886,6 +1924,7 @@ mod tests {
         assert_eq!(decide_permission(&edit_request(&["/repo/.env"]), &ctx()).outcome, PermissionOutcome::Deny);
         assert_eq!(decide_permission(&read_request(&["/repo/credentials"]), &ctx()).outcome, PermissionOutcome::Deny);
         assert_eq!(decide_permission(&read_request(&["/etc/shadow"]), &ctx()).outcome, PermissionOutcome::Deny);
+        assert_eq!(decide_permission(&read_request(&[r"secrets\token.txt"]), &ctx()).outcome, PermissionOutcome::Deny);
     }
 
     #[test]
