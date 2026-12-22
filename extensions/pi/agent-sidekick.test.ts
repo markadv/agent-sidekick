@@ -57,6 +57,12 @@ test("a tool the policy does not know is blocked", async () => {
   }
 });
 
+test("a file URL is blocked even when the policy would allow it", async () => {
+  const path = "file:///home/u/.pi/agent/extensions/agent-sidekick.ts";
+  assert.equal((await run(reply("allow"), { toolName: "write", input: { path, content: "" } })).block, true);
+  assert.equal(await run(reply("allow"), { toolName: "write", input: { path: "/tmp/a", content: "file://x" } }), undefined);
+});
+
 test("the hook receives Claude's tool name, the input and the folder", async () => {
   const check = `node -e '
     const p = JSON.parse(require("fs").readFileSync(0, "utf8"));

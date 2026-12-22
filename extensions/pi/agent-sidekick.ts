@@ -73,6 +73,10 @@ export default function (pi: any) {
     if (!toolName) {
       return { block: true, reason: `the agent-sidekick policy does not know the tool "${event.toolName}"` };
     }
+    // Pi opens a file URL as a full path, but the policy would read it as a relative one.
+    if (/^file:/i.test(event.input.path ?? "")) {
+      return { block: true, reason: "the agent-sidekick policy needs a plain path, not a file URL" };
+    }
     const verdict = await ask(hook, {
       tool_name: toolName,
       tool_input: event.input,
