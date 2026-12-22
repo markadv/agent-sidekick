@@ -83,6 +83,10 @@ jobs:
   pin:
     needs: publish
     environment: plugin-pin
+    # Two tag runs queue here instead of racing each other's push to the plugin repo.
+    concurrency:
+      group: plugin-pin
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -96,10 +100,13 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           mkdir hashes
-          gh release download "$REF_NAME" --repo "$REPO" --pattern '*.sha256' --dir hashes
-          hash_of() { cut -d' ' -f1 "hashes/agent-sidekick-${REF_NAME}-$1.tar.gz.sha256"; }
+          gh release download "$REF_NAME" --repo "$REPO" --pattern '*.tar.gz' --pattern '*.sha256' --dir hashes
+          # The pin is the hash of the published tarball itself; the .sha256 side file must agree with it.
+          hash_of() { sha256sum "hashes/agent-sidekick-${REF_NAME}-$1.tar.gz" | cut -d' ' -f1; }
           for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-msvc; do
-            hash_of "$target" | grep -Eqx '[0-9a-f]{64}' || { echo "no sha256 for $target"; exit 1; }
+            published=$(hash_of "$target")
+            echo "$published" | grep -Eqx '[0-9a-f]{64}' || { echo "no tarball for $target"; exit 1; }
+            [ "$published" = "$(cut -d' ' -f1 "hashes/agent-sidekick-${REF_NAME}-$target.tar.gz.sha256")" ] || { echo "sha256 side file disagrees for $target"; exit 1; }
           done
           cat > plugin/sidekick-pin.json <<EOF
           {
@@ -117,5 +124,7 @@ jobs:
           git config user.name "release-bot"
           git config user.email "release-bot@users.noreply.github.com"
           git add -- plugin/sidekick-pin.json plugin/.claude-plugin/plugin.json
+          # A rerun on the same tag finds the pin already committed.
+          git diff --cached --quiet && { echo "plugin already pins ${REF_NAME}"; exit 0; }
           git commit -m "chore: pin agent-sidekick ${REF_NAME}"
           git push

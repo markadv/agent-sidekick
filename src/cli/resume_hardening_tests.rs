@@ -227,7 +227,9 @@ async fn a_session_file_deleted_mid_lane_starts_a_fresh_session_instead_of_faili
         .await
         .expect("first turn completes");
     assert_eq!(lane.text(), format!("mode:new sid:{sid}"));
-    fs::remove_dir_all(&projects).expect("session store removes");
+    // Only this session's file: fakes spawned by concurrent tests inherit the projects env var
+    // and may write their own session files here at any moment.
+    fs::remove_file(projects.join("proj").join(format!("{sid}.jsonl"))).expect("session file removes");
 
     lane.updates.lock().unwrap().clear();
     let second = lane

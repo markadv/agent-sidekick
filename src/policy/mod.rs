@@ -79,15 +79,16 @@ static SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
         r"(\.env|\.env\.)",
         r"id_(rsa|ed25519)",
-        r"\.ssh/",
-        r"secrets?/",
+        r"\.ssh[\\/]",
+        r"secrets?[\\/]",
         r"credentials?",
         r"secret[^/]{0,200}\.(json|ya?ml)",
         r"[^/]{0,200}key[^/]{0,200}\.(pem|key)",
-        r"devin/config\.json",
-        r"/etc/(passwd|shadow)",
+        r"devin[\\/]config\.json",
+        r"[\\/]etc[\\/](passwd|shadow)",
     ]
     .iter()
+    // [\\/]: a Windows path separates with either slash, so C:\Users\u\.ssh\config is a secret.
     // Case-insensitive: macOS and Windows paths ignore case, so .ENV opens .env.
     .map(|pattern| compile(&format!("(?i){pattern}")))
     .collect()
@@ -747,10 +748,8 @@ fn protected_kind_in(
         spelled = format!("{}{}", home, &spelled[5..]);
     } else if env_home_prefixed(&spelled, "${HOME}") {
         spelled = format!("{}{}", home, &spelled[7..]);
-    } else if env_home_prefixed(&spelled, "$USERPROFILE") {
-        spelled = format!("{}{}", home, &spelled[12..]);
-    } else if env_home_prefixed(&spelled, "${USERPROFILE}") {
-        spelled = format!("{}{}", home, &spelled[14..]);
+    } else if let Some(prefix_len) = userprofile_prefix_len(&spelled) {
+        spelled = format!("{}{}", home, &spelled[prefix_len..]);
     } else if cwd.is_some() && !is_absolute_path(&spelled) {
         spelled = resolve_path_from(cwd.unwrap_or_default(), &spelled);
     }
@@ -1066,10 +1065,22 @@ fn is_home_prefixed(target: &str) -> bool {
 }
 
 fn env_home_prefixed(target: &str, prefix: &str) -> bool {
-    let Some(rest) = target.strip_prefix(prefix) else {
-        return false;
-    };
+    target.strip_prefix(prefix).is_some_and(starts_a_home_path)
+}
+
+fn starts_a_home_path(rest: &str) -> bool {
     rest.is_empty() || rest.starts_with('/') || (cfg!(windows) && rest.starts_with('\\'))
+}
+
+/// The length of a home-dir variable that starts `target`: sh's $USERPROFILE and ${USERPROFILE},
+/// cmd's %USERPROFILE% and PowerShell's $env:USERPROFILE and ${env:USERPROFILE}. cmd and PowerShell ignore the case.
+fn userprofile_prefix_len(target: &str) -> Option<usize> {
+    ["$USERPROFILE", "${USERPROFILE}", "%USERPROFILE%", "$env:USERPROFILE", "${env:USERPROFILE}"]
+        .iter()
+        .find_map(|prefix| {
+            let head = target.get(..prefix.len())?;
+            (head.eq_ignore_ascii_case(prefix) && starts_a_home_path(&target[prefix.len()..])).then_some(prefix.len())
+        })
 }
 
 #[cfg(not(windows))]
@@ -1732,6 +1743,25 @@ mod tests {
     }
 
     #[test]
+    fn secret_paths_spelled_with_windows_backslashes_are_denied() {
+        let paths = [
+            r"C:\Users\u\.ssh\config",
+            r"C:\repo\deploy\secrets\x.yaml",
+            r"C:\repo\deploy\secret\db.json",
+            r"C:\repo\conf\prod-secret.yaml",
+            r"C:\repo\tls\server-key.pem",
+            r"C:\Users\u\.config\devin\config.json",
+            r"\etc\passwd",
+        ];
+        for path in paths {
+            assert_eq!(decide_permission(&read_request(&[path]), &ctx()).outcome, PermissionOutcome::Deny, "{path}");
+            let command = format!("type {path}");
+            assert_eq!(execute_outcome(&command), PermissionOutcome::Deny, "{command}");
+            assert_eq!(severity_of(&command), BlockSeverity::Hard, "{command}");
+        }
+    }
+
+    #[test]
     fn a_secret_name_spelled_with_shell_quotes_escapes_or_globs_is_denied() {
         for command in [
             "cat .e''nv",
@@ -2310,6 +2340,20 @@ mod tests {
             &ctx(),
         );
         assert_eq!(decision.outcome, PermissionOutcome::Deny);
+    }
+
+    #[test]
+    fn cmd_and_powershell_userprofile_claude_settings_paths_are_denied() {
+        for command in [
+            "type %USERPROFILE%/.claude/settings.json",
+            "type %userprofile%/.claude/settings.json",
+            "Get-Content $env:USERPROFILE/.claude/settings.json",
+            "Get-Content $Env:UserProfile/.claude/settings.json",
+            "Get-Content ${env:USERPROFILE}/.claude/settings.json",
+        ] {
+            let decision = decide_permission(&execute_request(command), &ctx());
+            assert_eq!(decision.outcome, PermissionOutcome::Deny, "{command}");
+        }
     }
 
     #[test]

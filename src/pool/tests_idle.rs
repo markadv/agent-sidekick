@@ -72,12 +72,14 @@ async fn the_next_send_starts_a_new_process_and_reloads_the_saved_session_with_n
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_send_inside_the_idle_time_keeps_the_same_process() {
-    let (harness, _directory) = idle_harness(Some(IDLE_MS));
+    // Margins well above Windows' 15.6 ms timer tick, which a 40 ms idle time with a 10 ms margin missed.
+    let idle_ms = 400;
+    let (harness, _directory) = idle_harness(Some(idle_ms));
     let pool = Pool::new(harness.deps.clone());
     pool.send("/repo", "hello", SendOptions::default()).await;
-    sleep(Duration::from_millis(IDLE_MS / 2)).await;
+    sleep(Duration::from_millis(idle_ms / 2)).await;
     pool.send("/repo", "again", SendOptions::default()).await;
-    sleep(Duration::from_millis(IDLE_MS / 2 + 10)).await;
+    sleep(Duration::from_millis(idle_ms / 2 + 50)).await;
 
     assert_eq!(lock(&harness.clients).len(), 1);
     assert!(!lock(&harness.clients)[0].closed());

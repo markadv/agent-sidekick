@@ -89,10 +89,11 @@ async fn a_new_send_drops_an_uncollected_result() {
     assert_eq!(status["unclaimed"]["status"], "done", "{status}");
     assert_eq!(status["unclaimed"]["summary"], "slow done", "{status}");
 
-    // The first turn finished, so the server lists its owed verdict; the TS pool-level case never saw that key.
-    let mut second = sidekick.send("SLOW", json!({ "timeout_ms": SHORT_MS })).await;
-    second.as_object_mut().expect("send returns an object").remove("verdict_owed");
-    assert_eq!(second, json!({ "status": "running" }));
+    // The harness config leaves verdict_ledger unset, so a finished first turn owes no verdict.
+    assert_eq!(
+        sidekick.send("SLOW", json!({ "timeout_ms": SHORT_MS })).await,
+        json!({ "status": "running" })
+    );
 
     let status = sidekick.json("agent_status", json!({})).await;
     assert!(status.get("unclaimed").is_none(), "{status}");

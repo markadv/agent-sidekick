@@ -213,7 +213,7 @@ impl Lane {
             blocked: (!self.blocked.is_empty()).then(|| self.blocked.clone()),
             health: (self.turns > 0).then(|| self.health()),
             unclaimed: self.unclaimed.as_ref().and_then(|(turn, result)| {
-                (!lock(&turn.state).delivered).then(|| result.clone())
+                (lock(&turn.state).claims == 0).then(|| result.clone())
             }),
             owner: Some(self.owner.clone()),
             orphan: Some(self.orphan),

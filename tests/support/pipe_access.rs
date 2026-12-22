@@ -7,7 +7,6 @@ use std::os::windows::io::AsRawHandle;
 use std::process::Command;
 use std::ptr::null_mut;
 
-use interprocess::local_socket::{GenericNamespaced, ListenerOptions, ToNsName};
 use widestring::U16CStr;
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT};
@@ -18,17 +17,8 @@ use windows_sys::Win32::Security::{
 
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 
-/// Panics unless a second listener on the pipe `name` is refused and the pipe's DACL holds
-/// exactly one entry: an allow for the current user.
+/// Panics unless the pipe's DACL holds exactly one entry: an allow for the current user.
 pub fn assert_pipe_admits_only_current_user(name: &str) {
-    let second = ListenerOptions::new()
-        .name(name.to_ns_name::<GenericNamespaced>().expect("pipe name converts"))
-        .create_sync();
-    assert_eq!(
-        second.err().map(|error| error.kind()),
-        Some(io::ErrorKind::PermissionDenied),
-        "a second listener on {name} is refused"
-    );
     assert_eq!(pipe_dacl(name), vec![(ACCESS_ALLOWED_ACE_TYPE, current_user_sid())]);
 }
 

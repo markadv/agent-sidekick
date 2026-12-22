@@ -176,7 +176,8 @@ pub(crate) struct PendingTurn {
 pub(crate) struct TurnState {
     pub text: String,
     pub settled: bool,
-    pub delivered: bool,
+    /// Callers that received the result and did not give it back; above 0 means delivered.
+    pub claims: u32,
     pub context_lost: bool,
     /// Started inside a cancel drain: every update it would have measured was dropped.
     pub drained: bool,
@@ -201,7 +202,7 @@ impl PendingTurn {
             state: Mutex::new(TurnState {
                 text: String::new(),
                 settled: false,
-                delivered: false,
+                claims: 0,
                 context_lost,
                 drained,
                 started_at: Instant::now(),

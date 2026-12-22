@@ -8,9 +8,15 @@
 //! A hello may carry `"terminal"`, the caller's Herdr terminal id (HC_TERMINAL_ID);
 //! `{"watch":"<token>"}` streams one run's progress to its Herdr watcher (see `watch`).
 
+mod socket_security;
+
 pub mod connect;
 pub mod control;
 pub mod serve;
+
+pub(crate) use socket_security::listen;
+#[cfg(windows)]
+use socket_security::{current_user_sid, object_owner_sid, pipe_name};
 
 use std::fs;
 use std::io;
@@ -21,10 +27,7 @@ use interprocess::local_socket::tokio::prelude::*;
 use interprocess::local_socket::GenericFilePath;
 #[cfg(windows)]
 use interprocess::local_socket::GenericNamespaced;
-use interprocess::local_socket::{
-    tokio::{Listener, Stream},
-    ListenerOptions, Name,
-};
+use interprocess::local_socket::{tokio::Stream, Name};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -127,58 +130,8 @@ pub fn socket_name(socket: &Path) -> io::Result<Name<'static>> {
     }
     #[cfg(windows)]
     {
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(socket.to_string_lossy().as_bytes());
-        let hex: String = digest.iter().take(6).map(|byte| format!("{byte:02x}")).collect();
-        format!("agent-sidekick-{hex}").to_ns_name::<GenericNamespaced>()
+        pipe_name(socket).to_ns_name::<GenericNamespaced>()
     }
-}
-
-/// Every sidekick listener; a Windows pipe admits only the current user (interprocess sets FILE_FLAG_FIRST_PIPE_INSTANCE).
-pub fn listen(name: Name<'_>) -> io::Result<Listener> {
-    let options = ListenerOptions::new().name(name);
-    #[cfg(windows)]
-    let options = {
-        use interprocess::os::windows::local_socket::ListenerOptionsExt;
-        use interprocess::os::windows::security_descriptor::SecurityDescriptor;
-        use widestring::U16CString;
-        let sddl = U16CString::from_str(format!("D:P(A;;GA;;;{})", current_user_sid()?)).map_err(io::Error::other)?;
-        options.security_descriptor(SecurityDescriptor::deserialize(&sddl)?)
-    };
-    options.create_tokio()
-}
-
-#[cfg(windows)]
-fn current_user_sid() -> io::Result<String> {
-    use std::ptr::null_mut;
-    use widestring::U16CStr;
-    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
-    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    let mut token: HANDLE = null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut size = 0u32;
-    unsafe { GetTokenInformation(token, TokenUser, null_mut(), 0, &mut size) };
-    // usize words keep TOKEN_USER's pointer field aligned.
-    let mut buffer = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
-    let filled = unsafe { GetTokenInformation(token, TokenUser, buffer.as_mut_ptr().cast(), size, &mut size) };
-    let filled_error = io::Error::last_os_error();
-    unsafe { CloseHandle(token) };
-    if filled == 0 {
-        return Err(filled_error);
-    }
-    let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
-    let mut text = null_mut();
-    if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut text) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let sid = unsafe { U16CStr::from_ptr_str(text) }.to_string_lossy();
-    unsafe { LocalFree(text.cast()) };
-    Ok(sid)
 }
 
 pub fn lock_path(socket: &Path) -> PathBuf {
@@ -272,6 +225,20 @@ pub async fn dial(socket: &Path) -> Result<Stream, DialError> {
         let euid = unsafe { libc::geteuid() };
         if peer.uid() != euid {
             return Err(DialError::Refused(format!("server at {} runs as uid {}, not {euid}", socket.display(), peer.uid())));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+
+        // The owner, not the server's PID: a squatter's PID can be reused by a process of this user.
+        let Stream::NamedPipe(pipe) = &stream;
+        let pipe_name = pipe_name(socket);
+        let owner_sid = object_owner_sid(pipe.inner().as_raw_handle())
+            .map_err(|error| DialError::Refused(format!("pipe {pipe_name} owner SID: {error}")))?;
+        let current_sid = current_user_sid().map_err(|error| DialError::Refused(format!("pipe {pipe_name} current user SID: {error}")))?;
+        if owner_sid != current_sid {
+            return Err(DialError::Refused(format!("pipe {pipe_name} is owned by SID {owner_sid}, not {current_sid}")));
         }
     }
     Ok(stream)

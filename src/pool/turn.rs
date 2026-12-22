@@ -690,9 +690,26 @@ pub(crate) async fn await_turn(
         Ok(result) => result,
         Err(_) => return empty_result(TurnStatus::Running),
     };
-    if result.status != TurnStatus::Running && signal.is_none_or(|signal| !signal.is_cancelled())
-    {
-        lock(&turn.state).delivered = true;
+    if result.status != TurnStatus::Running {
+        mark_delivered_unless_abandoned(turn, signal).await;
     }
     result
+}
+
+/// How long a finished call waits for its client's cancel notice before its result counts as delivered.
+/// rmcp's event loop polls the handler's response and the incoming notice without bias, and drops a notice
+/// read after the response is written, so a client that left before the result existed can still look served.
+const ABANDON_GRACE_MS: u64 = 50;
+
+/// Claims `turn` at once, so no other wait or saved-result write takes it during the grace, and gives
+/// this caller's claim back if its `signal` fires within [`ABANDON_GRACE_MS`]. A claim from a concurrent
+/// caller (send, wait and cancel can await one turn together) keeps the result delivered.
+pub(crate) async fn mark_delivered_unless_abandoned(turn: &Turn, signal: Option<&CancellationToken>) {
+    lock(&turn.state).claims += 1;
+    if let Some(signal) = signal {
+        let grace = Duration::from_millis(ABANDON_GRACE_MS);
+        if tokio::time::timeout(grace, signal.cancelled()).await.is_ok() {
+            lock(&turn.state).claims -= 1;
+        }
+    }
 }

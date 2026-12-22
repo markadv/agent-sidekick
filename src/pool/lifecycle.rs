@@ -8,6 +8,7 @@ use tokio::task::JoinSet;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
+use super::turn::mark_delivered_unless_abandoned;
 use super::{lock, Lane, LaneRef, Pool, CANCEL_DRAIN_TIMEOUT_MS, DEFAULT_LANE};
 use crate::agent_client::AgentClient;
 use crate::types::{LaneState, TurnResult, TurnStatus};
@@ -79,10 +80,8 @@ impl Pool {
         }
 
         let result = turn.outcome().await;
-        if !signal.as_ref().is_some_and(|signal| signal.is_cancelled()) {
-            lock(&turn.state).delivered = true;
-        }
         timer.abort();
+        mark_delivered_unless_abandoned(&turn, signal.as_ref()).await;
         result
     }
 
