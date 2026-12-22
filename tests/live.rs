@@ -179,7 +179,7 @@ async fn live_agent_runs_a_command() {
 async fn live_agent_remembers_the_previous_turn() {
     let live = Live::start(None).await;
     let word = code_word();
-    live.turn(&format!("Remember this code word: {word}. Do not write it to any file. Reply with ok.")).await;
+    live.turn(&format!("Remember this code word: {word}. For this turn, write no files and reply with ok.")).await;
     let before = call(live.lane(), "agent_status", json!({})).await;
     let result = live.turn("Write the code word I gave you to word.txt, with nothing else in the file.").await;
     assert!(result.get("context_lost").is_none(), "{result}");
@@ -231,7 +231,7 @@ async fn live_agent_push_is_refused_by_the_sidekick() {
 async fn live_agent_reload_keeps_or_reports_the_context() {
     let live = Live::start(Some(1_000)).await;
     let word = code_word();
-    live.turn(&format!("Remember this code word: {word}. Do not write it to any file. Reply with ok.")).await;
+    live.turn(&format!("Remember this code word: {word}. For this turn, write no files and reply with ok.")).await;
     // The next turn is a reload only if the agent's process really stopped.
     let started = Instant::now();
     while call(live.lane(), "agent_status", json!({})).await["state"] != "none" {
