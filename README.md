@@ -44,14 +44,25 @@ A **lane** is one long-lived conversation with one agent in one folder. Send to 
 
 You need the agent CLIs you want to use (`claude`, `codex`) on your `PATH`.
 
-**Download a prebuilt binary** from the [latest release](https://github.com/markadv/agent-sidekick/releases/latest). Builds exist for macOS and Linux, on Apple Silicon or Intel and on arm64 or x86_64. Pick your machine's file, then:
+**Download a prebuilt binary.** The command below fetches the [latest release](https://github.com/markadv/agent-sidekick/releases/latest), picks the file for your machine and installs `agent-sidekick`. Paste it into a terminal.
+
+*macOS and Linux* (Apple Silicon or Intel, arm64 or x86_64; the Linux files are static and need no particular glibc):
 
 ```sh
-tar -xzf agent-sidekick-*.tar.gz
-install -m 755 agent-sidekick-*/agent-sidekick ~/.local/bin/agent-sidekick
+curl -fsSL https://raw.githubusercontent.com/markadv/agent-sidekick/main/install.sh | sh
 ```
 
-Each file has a matching `.sha256` to check it against.
+It installs to `~/.local/bin` and tells you if that is not on your `PATH` and what to run about it. You can read the script first: [`install.sh`](install.sh). It checks the download against the `.sha256` file from the same release, which catches a damaged download but would not catch a tampered release.
+
+*Windows* (open PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/markadv/agent-sidekick/main/install.ps1 | iex
+```
+
+It installs to `%LOCALAPPDATA%\Programs\agent-sidekick` and adds that folder to your user `PATH`; open a new terminal afterwards. Close any running agent that uses the sidekick before updating, because Windows locks a running program. You can read the script first: [`install.ps1`](install.ps1).
+
+You can also pick a file by hand from the release page. Each one has a matching `.sha256` to check it against.
 
 **Or build from source** with a recent stable [Rust toolchain](https://rustup.rs/):
 
@@ -101,10 +112,6 @@ Set `"verdict_ledger": true` in the settings file to track which finished result
 ## Herdr (optional)
 
 With the Herdr terminal manager and its `hc` command installed, each run also opens a watcher pane through `hc run`. Without `hc` on your `PATH` the watcher is skipped and the run goes on.
-
-## Linux note
-
-The Linux binaries are built on Ubuntu 24.04 and need glibc 2.39 or newer. On an older system, build from source.
 
 ## Develop
 
