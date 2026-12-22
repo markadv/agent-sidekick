@@ -720,11 +720,26 @@ fn path_within(inner: &str, outer: &str) -> bool {
 }
 
 fn agent_config_dirs() -> Vec<String> {
+    agent_config_dirs_from(|name| std::env::var(name).ok())
+}
+
+/// The default folders, and the ones the agents read instead when these variables are set.
+fn agent_config_dirs_from(env: impl Fn(&str) -> Option<String>) -> Vec<String> {
     let home = home_dir();
-    [".claude", ".claude-personal", ".pi/agent", ".config/opencode"]
-        .iter()
-        .flat_map(|name| {
-            let dir = normalize_path(&format!("{home}/{name}"));
+    let defaults = [".claude", ".claude-personal", ".pi/agent", ".config/opencode"]
+        .map(|name| Some(format!("{home}/{name}")));
+    let moved = [
+        env("CLAUDE_CONFIG_DIR"),
+        env("PI_CODING_AGENT_DIR"),
+        env("XDG_CONFIG_HOME").map(|dir| format!("{dir}/opencode")),
+    ];
+    defaults
+        .into_iter()
+        .chain(moved)
+        .flatten()
+        .filter(|dir| is_absolute_path(dir))
+        .flat_map(|dir| {
+            let dir = normalize_path(&dir);
             [dir.clone(), real_path(&dir)]
         })
         .collect()
@@ -1459,6 +1474,22 @@ mod tests {
 
     fn home() -> String {
         std::env::home_dir().unwrap().to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn agent_settings_moved_by_a_variable_are_protected() {
+        let dirs = super::agent_config_dirs_from(|name| match name {
+            "CLAUDE_CONFIG_DIR" => Some("/moved/claude".to_owned()),
+            "PI_CODING_AGENT_DIR" => Some("/moved/pi".to_owned()),
+            "XDG_CONFIG_HOME" => Some("/moved/config".to_owned()),
+            _ => None,
+        });
+        for file in ["/moved/claude/settings.json", "/moved/pi/extensions/x.ts", "/moved/config/opencode/opencode.json"] {
+            assert!(super::protected_kind_in(file, None, &dirs).is_some(), "{file}");
+        }
+        assert!(super::protected_kind_in("/moved/config/other/x", None, &dirs).is_none());
+        let unset = super::agent_config_dirs_from(|_| Some(String::new()));
+        assert!(super::protected_kind_in("/repo/src/x.rs", None, &unset).is_none());
     }
 
     #[test]
