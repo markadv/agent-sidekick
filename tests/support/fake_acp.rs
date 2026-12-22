@@ -842,6 +842,8 @@ fn handle_message(
             );
             drop(state);
             if args.iter().any(|arg| arg == "--fake-exit-after-session") {
+                // The client must read the session answer before it sees the exit.
+                std::thread::sleep(std::time::Duration::from_millis(100));
                 std::process::exit(0);
             }
         }
