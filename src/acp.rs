@@ -590,6 +590,16 @@ fn connection_terminated(shared: &Shared) -> bool {
         .is_some_and(|connection| connection.termination().is_some())
 }
 
+/// The error's message, followed by its data when it has any. Some agents put the real cause,
+/// such as a usage limit, only in the data.
+pub(crate) fn acp_error_text(error: &AcpError) -> String {
+    match &error.data {
+        None | Some(Value::Null) => error.message.clone(),
+        Some(Value::String(data)) => format!("{}: {data}", error.message),
+        Some(data) => format!("{}: {data}", error.message),
+    }
+}
+
 async fn with_exit<T, F>(shared: &Arc<Shared>, result: F) -> Result<T, PromptError>
 where
     F: Future<Output = Result<T, AcpError>>,
@@ -610,7 +620,7 @@ where
                         shared.exit.wait().await;
                         Err(exit_error(shared))
                     } else {
-                        Err(PromptError::new(error.message))
+                        Err(PromptError::new(acp_error_text(&error)))
                     }
                 }
             }

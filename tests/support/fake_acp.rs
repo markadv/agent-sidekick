@@ -632,6 +632,13 @@ fn handle_prompt(
         return;
     }
 
+    if prompt.contains("CREDITS_GONE") {
+        let mut message = error_message(&prompt_id, -32603, "Internal error");
+        message["error"]["data"] = json!("The monthly usage limit has been reached");
+        write_lines(stdout, vec![message]);
+        return;
+    }
+
     if prompt.contains("LIMIT") {
         write_lines(
             stdout,

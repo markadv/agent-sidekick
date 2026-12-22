@@ -225,6 +225,21 @@ async fn a_usage_limited_turn_opens_a_lane_on_the_next_adapter_with_the_same_mes
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_usage_limit_named_only_in_the_error_data_falls_back_to_the_next_adapter() {
+    let _env = EnvGuard::new();
+    let c = Contract::new(vec![limited_devin(), fake_adapter(Dialect::Claude, &[])]);
+
+    let result =
+        send_with_role(&c.lanes(), &fallback_roles(), "executor", &c.cwd(), "CREDITS_GONE", SendOptions::default()).await;
+
+    assert_eq!(result.result.status, TurnStatus::Done);
+    assert_eq!(result.lane.as_deref(), Some("default-claude"));
+    assert_eq!(result.fallback_from, Some(vec!["default@devin".to_owned()]));
+    assert_eq!(c.runs()[0]["detail"]["usage_limited"], json!(true));
+    c.pool.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_turn_that_is_not_usage_limited_stays_on_the_first_adapter() {
     let _env = EnvGuard::new();
     let c = Contract::new(vec![limited_devin(), fake_adapter(Dialect::Claude, &[])]);

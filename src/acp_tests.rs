@@ -3,12 +3,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use agent_client_protocol::Error as AcpError;
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::process::Command;
 use tokio::time::timeout;
 
-use crate::acp::{connect_acp, AcpClient, AcpDecide, AcpOptions};
+use crate::acp::{acp_error_text, connect_acp, AcpClient, AcpDecide, AcpOptions};
 use crate::agent_client::{AgentClient, OnBlocked, OnUpdate, PromptOutcome};
 use crate::cli::resume_test_support::bin;
 use crate::policy::{decide_permission, PolicyContext};
@@ -131,6 +132,26 @@ fn deny(reason: &str) -> PermissionDecision {
         reason: reason.to_owned(),
         severity: None,
     }
+}
+
+#[test]
+fn an_acp_error_shows_its_data_after_its_message() {
+    let error = AcpError::new(-32603, "Internal error")
+        .data(serde_json::json!("The monthly usage limit has been reached"));
+    assert_eq!(acp_error_text(&error), "Internal error: The monthly usage limit has been reached");
+}
+
+#[test]
+fn an_acp_error_without_data_shows_its_message_unchanged() {
+    assert_eq!(acp_error_text(&AcpError::new(-32603, "Internal error")), "Internal error");
+    let null = AcpError::new(-32603, "Internal error").data(serde_json::Value::Null);
+    assert_eq!(acp_error_text(&null), "Internal error");
+}
+
+#[test]
+fn structured_error_data_is_shown_as_json() {
+    let error = AcpError::new(-32603, "Internal error").data(serde_json::json!({ "code": "quota" }));
+    assert_eq!(acp_error_text(&error), r#"Internal error: {"code":"quota"}"#);
 }
 
 #[tokio::test(flavor = "multi_thread")]
