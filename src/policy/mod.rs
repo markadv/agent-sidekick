@@ -732,7 +732,10 @@ fn agent_config_dirs_from(env: impl Fn(&str) -> Option<String>) -> Vec<String> {
         env("CLAUDE_CONFIG_DIR"),
         env("PI_CODING_AGENT_DIR"),
         env("XDG_CONFIG_HOME").map(|dir| format!("{dir}/opencode")),
-    ];
+        env("OPENCODE_CONFIG_DIR"),
+        env("OPENCODE_CONFIG"),
+    ]
+    .map(|dir| dir.map(|dir| if is_home_prefixed(&dir) { format!("{home}{}", &dir[1..]) } else { dir }));
     defaults
         .into_iter()
         .chain(moved)
@@ -1480,11 +1483,13 @@ mod tests {
     fn agent_settings_moved_by_a_variable_are_protected() {
         let dirs = super::agent_config_dirs_from(|name| match name {
             "CLAUDE_CONFIG_DIR" => Some("/moved/claude".to_owned()),
-            "PI_CODING_AGENT_DIR" => Some("/moved/pi".to_owned()),
+            "PI_CODING_AGENT_DIR" => Some("~/moved-pi".to_owned()),
+            "OPENCODE_CONFIG" => Some("/moved/opencode.json".to_owned()),
             "XDG_CONFIG_HOME" => Some("/moved/config".to_owned()),
             _ => None,
         });
-        for file in ["/moved/claude/settings.json", "/moved/pi/extensions/x.ts", "/moved/config/opencode/opencode.json"] {
+        let moved_pi = format!("{}/moved-pi/extensions/x.ts", home());
+        for file in ["/moved/claude/settings.json", &moved_pi, "/moved/config/opencode/opencode.json", "/moved/opencode.json"] {
             assert!(super::protected_kind_in(file, None, &dirs).is_some(), "{file}");
         }
         assert!(super::protected_kind_in("/moved/config/other/x", None, &dirs).is_none());

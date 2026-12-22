@@ -74,7 +74,7 @@ mkdir -p ~/.pi/agent/extensions && agent-sidekick pi-extension > ~/.pi/agent/ext
 
 Without the extension the sidekick refuses to open a Pi lane.
 
-**OpenCode** runs commands without asking by default. The built-in entry sets `OPENCODE_PERMISSION` so that it asks before shell commands and edits. The sidekick does not check this when a lane opens, so keep that variable if you write your own entry, and do not give an OpenCode agent looser permissions in its own settings.
+**OpenCode** runs commands without asking by default. The built-in entry sets `OPENCODE_PERMISSION` so that it asks before shell commands and edits, and `OPENCODE_DISABLE_PROJECT_CONFIG` so that a repository's own OpenCode settings cannot turn that off. The sidekick does not check this when a lane opens, so keep both variables if you write your own entry, and do not give an OpenCode agent looser permissions in its own settings.
 
 **DeepSeek Harness** starts and answers through config alone, but config did not make it safe: it ran `git push` without asking, even with `DSH_PERMISSION_MODE=read-only`. It would need a plugin that asks the sidekick first, as the Pi extension does.
 

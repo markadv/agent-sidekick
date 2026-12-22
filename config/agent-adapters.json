@@ -34,7 +34,10 @@
     "transport": "acp",
     "command": "opencode",
     "args": ["acp"],
-    "env": {"OPENCODE_PERMISSION": "{\"bash\":\"ask\",\"edit\":\"ask\"}"},
+    "env": {
+      "OPENCODE_PERMISSION": "{\"bash\":\"ask\",\"edit\":\"ask\"}",
+      "OPENCODE_DISABLE_PROJECT_CONFIG": "1"
+    },
     "usage_limit_patterns": ["usage limit", "rate limit", "quota"]
   },
   {

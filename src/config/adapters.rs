@@ -188,7 +188,15 @@ fn to_adapter(entry: &Value, index: usize, source: &str) -> Result<Adapter, Stri
         Some(value) => {
             let variables: BTreeMap<String, String> = serde_json::from_value(value.clone())
                 .map_err(|_| format!("{where_} \"env\" must be an object of strings"))?;
-            for name in ["CLAUDE_CONFIG_DIR", "PI_CODING_AGENT_DIR", "XDG_CONFIG_HOME"] {
+            for name in [
+                "HOME",
+                "USERPROFILE",
+                "CLAUDE_CONFIG_DIR",
+                "PI_CODING_AGENT_DIR",
+                "XDG_CONFIG_HOME",
+                "OPENCODE_CONFIG",
+                "OPENCODE_CONFIG_DIR",
+            ] {
                 if variables.contains_key(name) {
                     return Err(format!(
                         "{where_} \"env\" must not set {name}; set it for agent-sidekick itself, so the policy protects that folder"
