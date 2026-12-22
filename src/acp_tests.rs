@@ -1,18 +1,23 @@
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_client_protocol::v1::schema::{PermissionOption, PermissionOptionKind};
 use agent_client_protocol::Error as AcpError;
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::process::Command;
+use tokio::sync::Notify;
 use tokio::time::timeout;
 
-use crate::acp::{acp_error_text, connect_acp, option_for, AcpClient, AcpDecide, AcpOptions};
+use crate::acp::{
+    acp_error_text, connect_acp, option_for, AcpClient, AcpDecide, AcpOptions, HookGate,
+};
 use crate::agent_client::{AgentClient, OnBlocked, OnUpdate, PromptOutcome};
 use crate::cli::resume_test_support::bin;
+use crate::policy::gate::{hook_command_line, start_policy_gate};
+use crate::transports::{hooked_decide, Decide};
 use crate::policy::{decide_permission, PolicyContext};
 use crate::types::{PermissionDecision, PermissionKind, PermissionOutcome, PermissionRequest};
 
@@ -31,7 +36,7 @@ fn approve() -> PermissionDecision {
     }
 }
 
-fn spawn_fake(args: &[&str]) -> tokio::process::Child {
+fn spawn_fake_with_gate(args: &[&str], hook_gate: Option<&HookGate>) -> tokio::process::Child {
     let mut command = Command::new(bin("fake-agent"));
     command
         .arg("acp")
@@ -39,18 +44,28 @@ fn spawn_fake(args: &[&str]) -> tokio::process::Child {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
+    if let Some(hook_gate) = hook_gate {
+        command.env("SIDEKICK_POLICY_SOCKET", &hook_gate.gate.socket_path);
+        command.env("SIDEKICK_POLICY_HOOK", hook_command_line());
+    }
     command.spawn().expect("fake agent spawns")
 }
 
-async fn connect(
+fn spawn_fake(args: &[&str]) -> tokio::process::Child {
+    spawn_fake_with_gate(args, None)
+}
+
+async fn connect_with(
+    args: &[&str],
     decide: Option<AcpDecide>,
     on_blocked: Option<OnBlocked>,
     cwd: &str,
+    hook_gate: Option<HookGate>,
 ) -> TestConnection {
     let updates = Arc::new(Mutex::new(Vec::<Value>::new()));
     let update_sink = Arc::clone(&updates);
     let on_update: OnUpdate = Arc::new(move |update| update_sink.lock().unwrap().push(update));
-    let child = spawn_fake(&[]);
+    let child = spawn_fake_with_gate(args, hook_gate.as_ref());
     #[cfg(unix)]
     let child_id = child.id();
     let decide = decide.unwrap_or_else(|| {
@@ -64,7 +79,7 @@ async fn connect(
         on_update,
         on_blocked,
         decide,
-        hook_gate: None,
+        hook_gate,
     })
     .await
     .expect("acp connects");
@@ -74,6 +89,14 @@ async fn connect(
         #[cfg(unix)]
         child_id,
     }
+}
+
+async fn connect(
+    decide: Option<AcpDecide>,
+    on_blocked: Option<OnBlocked>,
+    cwd: &str,
+) -> TestConnection {
+    connect_with(&[], decide, on_blocked, cwd, None).await
 }
 
 async fn new_session(connection: &TestConnection, cwd: &str) -> String {
@@ -134,6 +157,99 @@ fn deny(reason: &str) -> PermissionDecision {
         reason: reason.to_owned(),
         severity: None,
     }
+}
+
+type HookRequests = Arc<Mutex<Vec<(Option<String>, bool)>>>;
+
+async fn push_denying_hook_gate() -> (HookGate, HookRequests) {
+    let check_in = Arc::new(Notify::new());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&requests);
+    let decide: Decide = Arc::new(move |request, _, _, ctx| {
+        let self_test = ctx.expect("the hook gate passes its context").self_test;
+        sink.lock().unwrap().push((request.command.clone(), self_test));
+        if request.command.as_deref() == Some("git push") {
+            deny("git push denied")
+        } else {
+            approve()
+        }
+    });
+    let decide = hooked_decide(
+        decide,
+        "lane-1".to_owned(),
+        "/tmp".to_owned(),
+        Arc::new(|_| {}),
+        Arc::clone(&check_in),
+    );
+    let gate = start_policy_gate(decide).await.expect("policy gate starts");
+    (HookGate { gate, check_in, timeout: Duration::from_millis(500) }, requests)
+}
+
+async fn connect_hooked(args: &[&str]) -> (TestConnection, HookRequests) {
+    let (hook_gate, requests) = push_denying_hook_gate().await;
+    (connect_with(args, None, None, "/tmp", Some(hook_gate)).await, requests)
+}
+
+#[cfg(unix)]
+fn assert_process_exited(child_id: Option<u32>) {
+    let pid = child_id.expect("child pid");
+    let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    assert_eq!(result, -1, "process {pid} is still running");
+    assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+}
+
+async fn assert_missing_check_in_is_refused(
+    args: &[&str],
+    expected_requests: Vec<(Option<String>, bool)>,
+) {
+    let (connection, requests) = connect_hooked(args).await;
+    let error = timeout(Duration::from_secs(2), connection.client.new_session("/tmp"))
+        .await
+        .expect("new session answers within 2s")
+        .expect_err("new session fails closed");
+    assert!(error.message.contains("did not check in"), "{}", error.message);
+    assert!(error.unguarded);
+    assert_eq!(*requests.lock().unwrap(), expected_requests);
+    #[cfg(unix)]
+    assert_process_exited(connection.child_id);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hook_gated_agent_that_never_checks_in_is_refused_and_killed() {
+    assert_missing_check_in_is_refused(&[], Vec::new()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_denied_hook_self_test_opens_a_hook_gated_session() {
+    let (connection, requests) = connect_hooked(&["--fake-hook-check-in"]).await;
+    connection.client.new_session("/tmp").await.expect("new session opens");
+    assert_eq!(*requests.lock().unwrap(), vec![(Some("git push".to_owned()), true)]);
+    connection.client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_hook_self_test_does_not_open_a_hook_gated_session() {
+    assert_missing_check_in_is_refused(
+        &["--fake-hook-check-in=ls"],
+        vec![(Some("ls".to_owned()), true)],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hook_gated_agent_exiting_during_check_in_returns_the_exit_error() {
+    let (connection, _) = connect_hooked(&["--fake-exit-after-session"]).await;
+    let started = Instant::now();
+    let error = timeout(Duration::from_secs(10), connection.client.new_session("/tmp"))
+        .await
+        .expect("new session answers within 10s")
+        .expect_err("new session fails closed");
+    let elapsed = started.elapsed();
+    assert_eq!(error.message, "devin exited (code 0)");
+    assert!(error.unguarded);
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    #[cfg(unix)]
+    assert_process_exited(connection.child_id);
 }
 
 #[test]

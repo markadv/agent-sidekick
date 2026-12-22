@@ -227,6 +227,69 @@ async fn a_stale_persisted_session_falls_back_to_new_session_with_context_lost()
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_unguarded_persisted_session_fails_without_starting_fresh() {
+    let (_directory, lanes_path) = temp_lanes_path();
+    let first = harness();
+    let mut first_deps = first.deps;
+    first_deps.lanes_path = Some(lanes_path.clone());
+    Pool::new(first_deps)
+        .send("/repo", "hello", SendOptions::default())
+        .await;
+
+    let second = harness();
+    let mut deps = second.deps;
+    deps.lanes_path = Some(lanes_path.clone());
+    let real_spawn = deps.spawn_client.clone();
+    let spawned_clients = Arc::clone(&second.clients);
+    deps.spawn_client = Arc::new(move |request: SpawnRequest| {
+        let real_spawn = Arc::clone(&real_spawn);
+        let spawned_clients = Arc::clone(&spawned_clients);
+        let future: BoxFuture<Result<Arc<dyn AgentClient>, String>> = Box::pin(async move {
+            let client = (real_spawn)(request).await?;
+            let fake = lock(&spawned_clients)
+                .last()
+                .cloned()
+                .expect("real spawn records a fake client");
+            let hook: LoadSessionHook = Arc::new(|_, _| {
+                let future: BoxFuture<Result<(), PromptError>> = Box::pin(async move {
+                    Err(PromptError {
+                        message: "lane is unguarded".to_owned(),
+                        rate_limited: false,
+                        unguarded: true,
+                    })
+                });
+                future
+            });
+            fake.set_load_session_impl(Some(hook));
+            Ok(client)
+        });
+        future
+    });
+    let pool = Pool::new(deps);
+    let result = pool.send("/repo", "again", SendOptions::default()).await;
+
+    assert_eq!(result.status, TurnStatus::Error);
+    assert_eq!(result.error.as_deref(), Some("lane is unguarded"));
+    assert_eq!(
+        lock(&second.clients)[0].loads(),
+        vec![("/repo".to_owned(), "sess-1".to_owned())]
+    );
+    assert_eq!(lock(&second.clients)[0].sessions(), Vec::<String>::new());
+    let persisted: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&lanes_path).expect("lanes file exists after the failed send"),
+    )
+    .expect("lanes file is JSON");
+    let key = super::persist_key("/repo", "default");
+    assert_eq!(
+        persisted
+            .get(&key)
+            .and_then(|lane| lane.get("sessionId"))
+            .and_then(serde_json::Value::as_str),
+        Some("sess-1")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn reset_removes_the_persisted_lane_entry() {
     let (_directory, lanes_path) = temp_lanes_path();
     let harness = harness();

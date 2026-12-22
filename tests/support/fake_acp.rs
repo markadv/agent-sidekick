@@ -1,4 +1,5 @@
 use std::io::{self, BufRead, Write};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -758,6 +759,46 @@ fn response_id_is(id: &Option<Value>, expected: u64) -> bool {
     id.as_ref().and_then(Value::as_u64) == Some(expected)
 }
 
+fn fake_hook_check_in_command(args: &[String]) -> Option<&str> {
+    args.iter().find_map(|arg| {
+        if arg == "--fake-hook-check-in" {
+            Some("git push")
+        } else {
+            arg.strip_prefix("--fake-hook-check-in=")
+        }
+    })
+}
+
+fn run_fake_hook_check_in(args: &[String]) {
+    let Some(command) = fake_hook_check_in_command(args) else {
+        return;
+    };
+    let Ok(hook) = std::env::var("SIDEKICK_POLICY_HOOK") else {
+        return;
+    };
+    let payload = json!({
+        "session_id": "hook-self-test",
+        "tool_name": "Bash",
+        "tool_input": { "command": command },
+    })
+    .to_string();
+    let mut child = match Command::new("sh")
+        .arg("-c")
+        .arg(hook)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return,
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(payload.as_bytes());
+    }
+    let _ = child.wait();
+}
+
 fn handle_message(
     message: Value,
     state: &Arc<Mutex<State>>,
@@ -789,6 +830,7 @@ fn handle_message(
             )],
         ),
         Some("session/new") => {
+            run_fake_hook_check_in(args);
             let mut state = state.lock().unwrap();
             state.session_count += 1;
             write_lines(
@@ -798,6 +840,10 @@ fn handle_message(
                     json!({ "sessionId": format!("fake-{}", state.session_count) }),
                 )],
             );
+            drop(state);
+            if args.iter().any(|arg| arg == "--fake-exit-after-session") {
+                std::process::exit(0);
+            }
         }
         Some("session/load") => {
             write_lines(stdout, vec![error_message(&id, -32601, "Method not found")])

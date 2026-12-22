@@ -511,13 +511,23 @@ async fn wait_for_hook_gate(shared: &Arc<Shared>) -> Result<(), PromptError> {
     let Some(hook_gate) = &shared.hook_gate else {
         return Ok(());
     };
-    if let Err(message) = hook_gate.wait_for_check_in(&shared.name).await {
-        close_shared(shared).await;
-        let mut error = PromptError::new(message);
-        error.unguarded = true;
-        return Err(error);
-    }
-    Ok(())
+    let check_in = hook_gate.wait_for_check_in(&shared.name);
+    tokio::pin!(check_in);
+    let exit_wait = shared.exit.wait();
+    tokio::pin!(exit_wait);
+    let mut error = tokio::select! {
+        biased;
+        _ = &mut exit_wait => exit_error(shared),
+        result = &mut check_in => {
+            match result {
+                Ok(()) => return Ok(()),
+                Err(message) => PromptError::new(message),
+            }
+        }
+    };
+    error.unguarded = true;
+    close_shared(shared).await;
+    Err(error)
 }
 
 impl AgentClient for AcpClient {

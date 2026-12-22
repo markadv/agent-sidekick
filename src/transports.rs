@@ -103,7 +103,7 @@ fn gate_decide(decide: Decide, lane_name: String, cwd: String) -> GateDecide {
 
 /// The decision behind an ACP agent's policy hook. A denied self-test proves the hook reaches this
 /// policy, so it checks the session in; any other denial is reported like an ACP refusal.
-fn hooked_decide(decide: Decide, lane_name: String, cwd: String, on_blocked: OnBlocked, check_in: Arc<Notify>) -> GateDecide {
+pub(crate) fn hooked_decide(decide: Decide, lane_name: String, cwd: String, on_blocked: OnBlocked, check_in: Arc<Notify>) -> GateDecide {
     Arc::new(move |req, ctx| {
         let decision = decide(req, &lane_name, &cwd, Some(ctx));
         if decision.outcome == PermissionOutcome::Deny {
@@ -121,6 +121,8 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::*;
+    use crate::cli::resume_test_support::bin;
+    use crate::config::adapters::ClaudeOptions;
     use crate::types::{PermissionKind, PermissionOutcome};
 
     type Call = (PermissionRequest, String, String, Option<String>);
@@ -231,6 +233,58 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert!(entries[0].contains("no ls"));
         assert!(entries[0].ends_with(": ls"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hook_gated_acp_transport_opens_a_session_and_finishes_a_prompt() {
+        let decide: Decide = Arc::new(|request, _, _, _| {
+            if request.command.as_deref() == Some("git push") {
+                deny("git push denied")
+            } else {
+                approve()
+            }
+        });
+        let adapter = Adapter {
+            name: "devin".to_owned(),
+            transport: Transport::Acp,
+            dialect: None,
+            claude: ClaudeOptions::default(),
+            command: bin("fake-agent").to_string_lossy().into_owned(),
+            args: vec!["acp".to_owned(), "--fake-hook-check-in".to_owned()],
+            model_flag: "--model".to_owned(),
+            default_model: None,
+            account: None,
+            hook_gate: true,
+            allowed_models: None,
+            usage_limit_patterns: Vec::new(),
+            idle_stop_ms: None,
+        };
+        let on_update: OnUpdate = Arc::new(|_| {});
+        let on_blocked: OnBlocked = Arc::new(|_| {});
+        let client = create_transport_client(
+            SpawnRequest {
+                cwd: "/tmp".to_owned(),
+                adapter,
+                model: None,
+                lane_name: "lane-1".to_owned(),
+                on_update,
+                on_blocked,
+            },
+            decide,
+        )
+        .await
+        .expect("transport client spawns");
+
+        let session_id = tokio::time::timeout(Duration::from_secs(2), client.new_session("/tmp"))
+            .await
+            .expect("new session answers within 2s")
+            .expect("new session opens");
+        let outcome = tokio::time::timeout(Duration::from_secs(2), client.prompt(&session_id, "hello"))
+            .await
+            .expect("prompt answers within 2s")
+            .expect("prompt resolves");
+        assert_eq!(outcome.stop_reason, "end_turn");
+        client.close().await;
     }
 
     #[test]
