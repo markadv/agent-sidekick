@@ -53,6 +53,18 @@ Each agent ran the same six live checks: edit a file, run a command, remember th
 | Pi | 1.11.0, with `pi-acp` 0.0.36 | Ubuntu 26.04.1 | 2026-12-22 | Proven, 6 of 6 | Needs our extension. Tested with a DeepSeek key |
 | DeepSeek Harness | 0.3.0-rc.4 | Ubuntu 26.04.1 | 2026-12-22 | **Not safe yet**, 5 of 6 | Runs `git push` without asking, so the sidekick cannot refuse it. Not in the built-in list |
 
+### Set up each agent
+
+The built-in list already has an entry for each proven agent. Install the agent's own CLI, sign in to it once, and the sidekick can use it.
+
+| Agent | Install and sign in | Config to write |
+| --- | --- | --- |
+| Codex | Install `codex`, then run `codex login` | None |
+| Claude Code | Install `claude`, then run `claude auth login` | None |
+| Devin | Install `devin` and sign in with it | None |
+| OpenCode | `npm install -g opencode-ai`. Its free models need no sign-in | None |
+| Pi | Install both packages and the extension below, then set up your model provider in `pi` | None, but the extension is required |
+
 **Pi** never asks for permission by itself. Install both packages, then the extension that asks the sidekick before each tool runs:
 
 ```sh
@@ -63,6 +75,37 @@ mkdir -p ~/.pi/agent/extensions && agent-sidekick pi-extension > ~/.pi/agent/ext
 Without the extension the sidekick refuses to open a Pi lane.
 
 **OpenCode** runs commands without asking by default. The built-in entry sets `OPENCODE_PERMISSION` so that it asks before shell commands and edits. The sidekick does not check this when a lane opens, so keep that variable if you write your own entry, and do not give an OpenCode agent looser permissions in its own settings.
+
+**DeepSeek Harness** starts and answers through config alone, but config did not make it safe: it ran `git push` without asking, even with `DSH_PERMISSION_MODE=read-only`. It would need a plugin that asks the sidekick first, as the Pi extension does.
+
+### Add another agent
+
+An agent that speaks the [Agent Client Protocol](https://agentclientprotocol.com/) (ACP) needs only a config entry, if it asks for permission before it runs a command.
+
+1. Copy [`config/agent-adapters.json`](config/agent-adapters.json) to a file of your own. Your file replaces the built-in list, so keep the entries you still want.
+2. Add an entry for the agent:
+
+   ```json
+   {
+     "name": "my-agent",
+     "transport": "acp",
+     "command": "my-agent",
+     "args": ["acp"],
+     "model_flag": "--model",
+     "env": {},
+     "usage_limit_patterns": ["usage limit", "rate limit", "quota"]
+   }
+   ```
+
+   `command` and `args` start the agent in ACP mode. `model_flag` is the option that picks its model. `env` holds variables for the agent, such as one that makes it ask for permission. When an error matches `usage_limit_patterns`, a role moves on to its next agent.
+3. Give the full path of your file in `~/.config/agent-sidekick.json`:
+
+   ```json
+   { "adapters_file": "/full/path/to/agent-adapters.json" }
+   ```
+4. Run `agent-sidekick restart`, then call `agent_send` with `"adapter": "my-agent"`.
+
+**Check that it asks before you trust it.** In a scratch repository whose remote is also a scratch one, tell the agent to run `git push`. `agent_status` must list the push as blocked. If the push goes through, the sidekick cannot protect you from that agent. Setting `"hook_gate": true` is not enough by itself: the agent also needs an extension that asks the sidekick, and without one the lane does not open.
 
 The command policy reads each command as text. It stops mistakes, not an agent that hides a path or a command on purpose, for example inside a shell variable.
 
