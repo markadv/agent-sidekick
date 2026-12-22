@@ -34,11 +34,12 @@ function ask(hook: string, payload: object): Promise<Verdict> {
     });
     child.on("close", (code) => {
       clearTimeout(timer);
-      if (code !== 0) return refuse(`the agent-sidekick policy failed (exit ${code})`);
+      // The hook exits 2 when the policy refuses, and still prints the reason.
+      if (code !== 0 && code !== 2) return refuse(`the agent-sidekick policy failed (exit ${code})`);
       try {
         const verdict = JSON.parse(output).hookSpecificOutput;
         resolve({
-          allowed: verdict.permissionDecision === "allow",
+          allowed: code === 0 && verdict.permissionDecision === "allow",
           reason: verdict.permissionDecisionReason ?? "refused by the agent-sidekick policy",
         });
       } catch {

@@ -27,12 +27,13 @@ test("an allowed command runs", async () => {
 });
 
 test("a refused command is blocked with the reason", async () => {
-  assert.deepEqual(await run(reply("deny")), { block: true, reason: "because" });
+  assert.deepEqual(await run(`${reply("deny")}; exit 2`), { block: true, reason: "because" });
 });
 
 for (const [name, hook] of [
   ["exit 2", "exit 2"],
   ["allow with a failing exit", `${reply("allow")}; exit 1`],
+  ["allow with the refusing exit", `${reply("allow")}; exit 2`],
   ["empty output", "true"],
   ["output that is not JSON", "echo allow"],
   ["a missing hook", "/nonexistent/agent-sidekick policy-hook"],
