@@ -92,6 +92,7 @@ fn limited_devin() -> Adapter {
         default_model: None,
         account: None,
         hook_gate: false,
+        env: Default::default(),
         allowed_models: None,
         usage_limit_patterns: vec![Regex::new("usage limit").expect("valid regex")],
         idle_stop_ms: None,
