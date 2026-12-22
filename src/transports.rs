@@ -261,11 +261,12 @@ mod tests {
             usage_limit_patterns: Vec::new(),
             idle_stop_ms: None,
         };
+        let cwd = std::env::temp_dir().to_string_lossy().into_owned();
         let on_update: OnUpdate = Arc::new(|_| {});
         let on_blocked: OnBlocked = Arc::new(|_| {});
         let client = create_transport_client(
             SpawnRequest {
-                cwd: "/tmp".to_owned(),
+                cwd: cwd.clone(),
                 adapter,
                 model: None,
                 lane_name: "lane-1".to_owned(),
@@ -277,7 +278,7 @@ mod tests {
         .await
         .expect("transport client spawns");
 
-        let session_id = tokio::time::timeout(Duration::from_secs(2), client.new_session("/tmp"))
+        let session_id = tokio::time::timeout(Duration::from_secs(2), client.new_session(&cwd))
             .await
             .expect("new session answers within 2s")
             .expect("new session opens");
