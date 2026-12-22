@@ -64,3 +64,76 @@ async fn the_serve_listener_refuses_a_taken_pipe_name() {
     let error = socket_security::listen(name).expect_err("serve's listener binds a taken pipe");
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
 }
+
+#[test]
+fn install_path_update_preserves_the_registry_kind_and_expansion() {
+    let script = r##"
+$ErrorActionPreference = 'Stop'
+$repo = $args[0]
+$install = Join-Path $repo 'install.ps1'
+$tokens = $null
+$parseErrors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($install, [ref]$tokens, [ref]$parseErrors)
+if ($parseErrors.Count -ne 0) { throw "install.ps1 does not parse: $($parseErrors[0].Message)" }
+$functionAst = $ast.Find({
+  param($node)
+  $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Update-AgentSidekickUserPath'
+}, $true)
+if ($null -eq $functionAst) { throw 'install.ps1 does not define Update-AgentSidekickUserPath' }
+$updatePath = $functionAst.Body.GetScriptBlock()
+
+$options = [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
+$expandKind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+$stringKind = [Microsoft.Win32.RegistryValueKind]::String
+$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+$hadPath = @($key.GetValueNames()) -contains 'Path'
+$oldValue = $null
+$oldKind = $expandKind
+if ($hadPath) {
+  $oldValue = $key.GetValue('Path', '', $options)
+  $oldKind = $key.GetValueKind('Path')
+}
+$bindir = Join-Path ([IO.Path]::GetTempPath()) ('agent-sidekick-test-' + [guid]::NewGuid().ToString('N'))
+try {
+  $prefix = '%USERPROFILE%\agent-sidekick-test'
+  $key.SetValue('Path', $prefix, $expandKind)
+  & $updatePath $bindir
+  $raw = [string]$key.GetValue('Path', '', $options)
+  $kind = $key.GetValueKind('Path')
+  if ($raw -ne ($prefix + ';' + $bindir)) { throw "expanded or changed the existing PATH: $raw" }
+  if ($kind -ne $expandKind) { throw "PATH kind changed to $kind" }
+
+  $key.SetValue('Path', '', $stringKind)
+  & $updatePath $bindir
+  $raw = [string]$key.GetValue('Path', '', $options)
+  $kind = $key.GetValueKind('Path')
+  if ($raw -ne $bindir) { throw "empty PATH gained a leading separator: $raw" }
+  if ($kind -ne $stringKind) { throw "empty PATH kind changed to $kind" }
+} finally {
+  if ($hadPath) {
+    $key.SetValue('Path', $oldValue, $oldKind)
+  } else {
+    $key.DeleteValue('Path', $false)
+  }
+  $probe = [guid]::NewGuid().ToString()
+  [Environment]::SetEnvironmentVariable($probe, '1', 'User')
+  [Environment]::SetEnvironmentVariable($probe, [NullString]::Value, 'User')
+  $key.Dispose()
+}
+"##;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let test = dir.path().join("install_path_test.ps1");
+    std::fs::write(&test, script).expect("write PowerShell test");
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(&test)
+        .arg(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("powershell.exe runs the installer PATH test");
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

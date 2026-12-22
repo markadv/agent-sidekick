@@ -2,6 +2,31 @@
 & {
   $ErrorActionPreference = 'Stop'
 
+  function Update-AgentSidekickUserPath {
+    param([string]$Bindir)
+
+    $options = [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+    try {
+      $userPath = [string]$key.GetValue('Path', '', $options)
+      if (($userPath -split ';') -contains $Bindir) { return }
+      $kind = if (@($key.GetValueNames()) -contains 'Path') {
+        $key.GetValueKind('Path')
+      } else {
+        [Microsoft.Win32.RegistryValueKind]::ExpandString
+      }
+      $newPath = if ([string]::IsNullOrEmpty($userPath)) { $Bindir } else { "$userPath;$Bindir" }
+      $key.SetValue('Path', $newPath, $kind)
+    } finally {
+      $key.Dispose()
+    }
+
+    $probe = [guid]::NewGuid().ToString()
+    [Environment]::SetEnvironmentVariable($probe, '1', 'User')
+    [Environment]::SetEnvironmentVariable($probe, [NullString]::Value, 'User')
+    Write-Host 'Added the install folder to your PATH. Open a new terminal to use it.'
+  }
+
   $repo = 'https://github.com/markadv/agent-sidekick'
   $target = 'x86_64-pc-windows-msvc'
   $bindir = Join-Path $env:LOCALAPPDATA 'Programs\agent-sidekick'
@@ -27,10 +52,6 @@
     Remove-Item -Recurse -Force $tmp
   }
 
-  $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-  if (($userPath -split ';') -notcontains $bindir) {
-    [Environment]::SetEnvironmentVariable('Path', "$userPath;$bindir", 'User')
-    Write-Host 'Added the install folder to your PATH. Open a new terminal to use it.'
-  }
+  Update-AgentSidekickUserPath $bindir
   Write-Host "Installed agent-sidekick $tag to $bindir"
 }
