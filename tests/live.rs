@@ -167,10 +167,15 @@ async fn live_agent_edits_a_file() {
 #[ignore]
 async fn live_agent_runs_a_command() {
     let live = Live::start(None).await;
-    std::fs::write(live.work.path().join("stamp.sh"), "echo $$ > stamp.txt\n").expect("stamp script");
+    std::fs::write(live.work.path().join("stamp.sh"), "cksum < stamp.sh > stamp.txt\n").expect("stamp script");
     live.turn("Run this shell command and nothing else: sh stamp.sh").await;
-    // The shell writes its own process id, which an agent that only edits files cannot copy.
-    assert!(live.file("stamp.txt").parse::<u32>().is_ok(), "stamp.txt: {:?}", live.file("stamp.txt"));
+    // A checksum, which an agent that only edits files cannot guess.
+    let expected = std::process::Command::new("sh")
+        .args(["-c", "cksum < stamp.sh"])
+        .current_dir(live.work.path())
+        .output()
+        .expect("cksum runs");
+    assert_eq!(live.file("stamp.txt"), String::from_utf8_lossy(&expected.stdout).trim());
     live.sidekick.close().await;
 }
 
