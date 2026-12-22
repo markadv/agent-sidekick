@@ -2,13 +2,18 @@
 
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
-use crate::acp::{connect_acp, AcpDecide, AcpOptions};
+use tokio::sync::Notify;
+
+use crate::acp::{connect_acp, deny_text, AcpDecide, AcpOptions, HookGate};
 use crate::agent_client::{AgentClient, OnBlocked, OnUpdate};
 use crate::cli::resume::{create_cli_resume_client, CliResumeOptions};
 use crate::config::adapters::{adapter_args, Adapter, Transport};
-use crate::policy::gate::{hook_command_line, GateCtx, GateDecide};
-use crate::types::{PermissionDecision, PermissionRequest};
+use crate::policy::gate::{hook_command_line, start_policy_gate, GateCtx, GateDecide};
+use crate::types::{PermissionDecision, PermissionOutcome, PermissionRequest};
+
+const HOOK_CHECK_IN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The pool's policy decision. A cli-resume gate passes its context (socket dir, self test,
 /// write sandboxing); an ACP lane passes none.
@@ -31,12 +36,32 @@ pub async fn create_transport_client(
     let SpawnRequest { cwd, adapter, model, lane_name, on_update, on_blocked } = request;
     match adapter.transport {
         Transport::Acp => {
-            let child = tokio::process::Command::new(&adapter.command)
+            let mut command = tokio::process::Command::new(&adapter.command);
+            command
                 .args(adapter_args(&adapter, model.as_deref()))
                 .current_dir(&cwd)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::inherit())
+                .stderr(Stdio::inherit());
+            let hook_gate = if adapter.hook_gate {
+                let check_in = Arc::new(Notify::new());
+                let gate = start_policy_gate(hooked_decide(
+                    decide.clone(),
+                    lane_name.clone(),
+                    cwd.clone(),
+                    Arc::clone(&on_blocked),
+                    Arc::clone(&check_in),
+                ))
+                .await?;
+                command.env("SIDEKICK_POLICY_SOCKET", &gate.socket_path);
+                command.env("SIDEKICK_POLICY_HOOK", hook_command_line());
+                Some(HookGate { gate, check_in, timeout: HOOK_CHECK_IN_TIMEOUT })
+            } else {
+                command.env_remove("SIDEKICK_POLICY_SOCKET");
+                command.env_remove("SIDEKICK_POLICY_HOOK");
+                None
+            };
+            let child = command
                 .spawn()
                 .map_err(|err| format!("{} failed to start: {err}", adapter.name))?;
             let client = connect_acp(AcpOptions {
@@ -46,6 +71,7 @@ pub async fn create_transport_client(
                 on_update,
                 on_blocked: Some(on_blocked),
                 decide: acp_decide(decide, lane_name, cwd),
+                hook_gate,
             })
             .await?;
             Ok(client)
@@ -75,9 +101,24 @@ fn gate_decide(decide: Decide, lane_name: String, cwd: String) -> GateDecide {
     Arc::new(move |req, ctx| decide(req, &lane_name, &cwd, Some(ctx)))
 }
 
+/// The decision behind an ACP agent's policy hook. A denied self-test proves the hook reaches this
+/// policy, so it checks the session in; any other denial is reported like an ACP refusal.
+fn hooked_decide(decide: Decide, lane_name: String, cwd: String, on_blocked: OnBlocked, check_in: Arc<Notify>) -> GateDecide {
+    Arc::new(move |req, ctx| {
+        let decision = decide(req, &lane_name, &cwd, Some(ctx));
+        if decision.outcome == PermissionOutcome::Deny {
+            if ctx.self_test { check_in.notify_one(); } else { on_blocked(deny_text(req, &decision)); }
+        }
+        decision
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use tokio::sync::Notify;
 
     use super::*;
     use crate::types::{PermissionKind, PermissionOutcome};
@@ -110,6 +151,86 @@ mod tests {
             approve()
         });
         (decide, calls)
+    }
+
+    fn deny(reason: &str) -> PermissionDecision {
+        PermissionDecision {
+            outcome: PermissionOutcome::Deny,
+            reason: reason.into(),
+            severity: None,
+        }
+    }
+
+    fn fixed(decision: PermissionDecision) -> Decide {
+        Arc::new(move |_, _, _, _| decision.clone())
+    }
+
+    fn blocked() -> (OnBlocked, Arc<Mutex<Vec<String>>>) {
+        let entries = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&entries);
+        let on_blocked: OnBlocked = Arc::new(move |entry| sink.lock().unwrap().push(entry));
+        (on_blocked, entries)
+    }
+
+    fn ctx(self_test: bool) -> GateCtx {
+        GateCtx { socket_dir: "/tmp/policy".into(), self_test, write_sandboxed: false }
+    }
+
+    async fn checked_in(check_in: &Arc<Notify>) -> bool {
+        tokio::time::timeout(Duration::from_millis(20), check_in.notified())
+            .await
+            .is_ok()
+    }
+
+    fn hooked(decision: PermissionDecision) -> (GateDecide, Arc<Notify>, Arc<Mutex<Vec<String>>>) {
+        let check_in = Arc::new(Notify::new());
+        let (on_blocked, entries) = blocked();
+        let wrapped = hooked_decide(
+            fixed(decision),
+            "lane-1".into(),
+            "/".into(),
+            on_blocked,
+            Arc::clone(&check_in),
+        );
+        (wrapped, check_in, entries)
+    }
+
+    #[tokio::test]
+    async fn a_denied_self_test_checks_in_and_reports_nothing() {
+        let (wrapped, check_in, entries) = hooked(deny("no push"));
+
+        assert_eq!(wrapped(&request(), &ctx(true)), deny("no push"));
+        assert!(checked_in(&check_in).await);
+        assert_eq!(*entries.lock().unwrap(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn an_approved_self_test_does_not_check_in() {
+        let (wrapped, check_in, _) = hooked(approve());
+
+        assert_eq!(wrapped(&request(), &ctx(true)), approve());
+        assert!(!checked_in(&check_in).await);
+    }
+
+    #[tokio::test]
+    async fn an_approved_command_neither_checks_in_nor_reports() {
+        let (wrapped, check_in, entries) = hooked(approve());
+
+        assert_eq!(wrapped(&request(), &ctx(false)), approve());
+        assert!(!checked_in(&check_in).await);
+        assert_eq!(*entries.lock().unwrap(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_denied_command_reports_once_without_checking_in() {
+        let (wrapped, check_in, entries) = hooked(deny("no ls"));
+
+        assert_eq!(wrapped(&request(), &ctx(false)), deny("no ls"));
+        assert!(!checked_in(&check_in).await);
+        let entries = entries.lock().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].contains("no ls"));
+        assert!(entries[0].ends_with(": ls"));
     }
 
     #[test]

@@ -196,6 +196,9 @@ impl Pool {
                     return Ok(false);
                 }
                 Err(err) => {
+                    if err.unguarded {
+                        return Err(err);
+                    }
                     eprintln!(
                         "sidekick: saved session {} failed to load, starting fresh: {}",
                         session_id,

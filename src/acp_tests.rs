@@ -64,6 +64,7 @@ async fn connect(
         on_update,
         on_blocked,
         decide,
+        hook_gate: None,
     })
     .await
     .expect("acp connects");
@@ -576,6 +577,7 @@ async fn a_prompt_response_without_a_stop_reason_rejects() {
         on_update,
         on_blocked: None,
         decide,
+        hook_gate: None,
     })
     .await
     .expect("acp connects");

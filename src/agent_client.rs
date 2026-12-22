@@ -25,11 +25,12 @@ pub struct PromptOutcome {
 pub struct PromptError {
     pub message: String,
     pub rate_limited: bool,
+    pub unguarded: bool,
 }
 
 impl PromptError {
     pub fn new(message: impl Into<String>) -> Self {
-        Self { message: message.into(), rate_limited: false }
+        Self { message: message.into(), rate_limited: false, unguarded: false }
     }
 }
 

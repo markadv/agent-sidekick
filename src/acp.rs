@@ -6,6 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
@@ -29,12 +30,33 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use crate::agent_client::{
     AgentClient, BoxFuture, OnBlocked, OnExit, OnUpdate, PromptError, PromptOutcome,
 };
+use crate::policy::gate::PolicyGate;
 use crate::policy::{is_drive_relative, is_inside_workspace, real_path, severity_of};
 use crate::types::{
     BlockSeverity, PermissionDecision, PermissionKind, PermissionOutcome, PermissionRequest,
 };
 
 pub type AcpDecide = Arc<dyn Fn(&PermissionRequest) -> PermissionDecision + Send + Sync>;
+
+pub struct HookGate {
+    pub gate: PolicyGate,
+    pub check_in: Arc<Notify>,
+    pub timeout: Duration,
+}
+
+impl HookGate {
+    async fn wait_for_check_in(&self, agent: &str) -> Result<(), String> {
+        tokio::time::timeout(self.timeout, self.check_in.notified())
+            .await
+            .map_err(|_| format!("{agent} did not check in with the sidekick's policy hook, so its commands could not be refused and the lane was not opened. For Pi, install the extension: mkdir -p ~/.pi/agent/extensions && agent-sidekick pi-extension > ~/.pi/agent/extensions/agent-sidekick.ts"))
+    }
+}
+
+impl Drop for HookGate {
+    fn drop(&mut self) {
+        self.gate.close();
+    }
+}
 
 pub struct AcpOptions {
     pub name: String,
@@ -43,6 +65,7 @@ pub struct AcpOptions {
     pub on_update: OnUpdate,
     pub on_blocked: Option<OnBlocked>,
     pub decide: AcpDecide,
+    pub hook_gate: Option<HookGate>,
 }
 
 pub struct AcpClient {
@@ -63,6 +86,7 @@ struct Shared {
     on_update: OnUpdate,
     on_blocked: Option<OnBlocked>,
     decide: AcpDecide,
+    hook_gate: Option<HookGate>,
     seen_tool_calls: Mutex<SeenToolCalls>,
     connection: Mutex<Option<ConnectionTo<Agent>>>,
     exit: Arc<ExitState>,
@@ -358,6 +382,7 @@ pub async fn connect_acp(opts: AcpOptions) -> Result<Arc<AcpClient>, String> {
         on_update,
         on_blocked,
         decide,
+        hook_gate,
     } = opts;
     if child.stdin.is_none() || child.stdout.is_none() {
         return Err("acp child process must be spawned with piped stdio".to_owned());
@@ -384,6 +409,7 @@ pub async fn connect_acp(opts: AcpOptions) -> Result<Arc<AcpClient>, String> {
         on_update,
         on_blocked,
         decide,
+        hook_gate,
         seen_tool_calls: Mutex::new(SeenToolCalls::default()),
         connection: Mutex::new(None),
         exit,
@@ -442,9 +468,13 @@ pub async fn connect_acp(opts: AcpOptions) -> Result<Arc<AcpClient>, String> {
         });
     tokio::spawn(connect);
 
-    let connection = connection_rx
-        .await
-        .map_err(|_| format!("{} exited before the ACP connection opened", shared.name))?;
+    let connection = match connection_rx.await {
+        Ok(connection) => connection,
+        Err(_) => {
+            close_shared(&shared).await;
+            return Err(format!("{} exited before the ACP connection opened", shared.name));
+        }
+    };
     *lock(&shared.connection) = Some(connection.clone());
 
     let initialize = InitializeRequest::new(ProtocolVersion::V1)
@@ -456,11 +486,38 @@ pub async fn connect_acp(opts: AcpOptions) -> Result<Arc<AcpClient>, String> {
                 .terminal(false),
         )
         .client_info(Implementation::new("agent-sidekick", crate::daemon::VERSION));
-    with_exit(&shared, connection.send_request(initialize).block_task())
-        .await
-        .map_err(|error| error.message)?;
+    if let Err(error) = with_exit(&shared, connection.send_request(initialize).block_task()).await {
+        close_shared(&shared).await;
+        return Err(error.message);
+    }
 
     Ok(Arc::new(AcpClient { shared }))
+}
+
+async fn close_shared(shared: &Arc<Shared>) {
+    if let Some(hook_gate) = &shared.hook_gate {
+        hook_gate.gate.close();
+    }
+    *lock(&shared.stdin) = None;
+    let shutdown = lock(&shared.shutdown_tx).take();
+    if let Some(shutdown) = shutdown {
+        let _ = shutdown.send(());
+    }
+    shared.exit.request_kill();
+    shared.exit.wait().await;
+}
+
+async fn wait_for_hook_gate(shared: &Arc<Shared>) -> Result<(), PromptError> {
+    let Some(hook_gate) = &shared.hook_gate else {
+        return Ok(());
+    };
+    if let Err(message) = hook_gate.wait_for_check_in(&shared.name).await {
+        close_shared(shared).await;
+        let mut error = PromptError::new(message);
+        error.unguarded = true;
+        return Err(error);
+    }
+    Ok(())
 }
 
 impl AgentClient for AcpClient {
@@ -476,6 +533,7 @@ impl AgentClient for AcpClient {
                     .block_task(),
             )
             .await?;
+            wait_for_hook_gate(&shared).await?;
             Ok(response.session_id.to_string())
         })
     }
@@ -493,6 +551,7 @@ impl AgentClient for AcpClient {
                     .block_task(),
             )
             .await?;
+            wait_for_hook_gate(&shared).await?;
             Ok(())
         })
     }
@@ -548,13 +607,7 @@ impl AgentClient for AcpClient {
     fn close(&self) -> BoxFuture<()> {
         let shared = Arc::clone(&self.shared);
         Box::pin(async move {
-            *lock(&shared.stdin) = None;
-            let shutdown = lock(&shared.shutdown_tx).take();
-            if let Some(shutdown) = shutdown {
-                let _ = shutdown.send(());
-            }
-            shared.exit.request_kill();
-            shared.exit.wait().await;
+            close_shared(&shared).await;
         })
     }
 }

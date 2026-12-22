@@ -573,6 +573,7 @@ impl TurnRun {
             let _ = result_tx.send(Err(PromptError {
                 message,
                 rate_limited: turn_state.rate_limited(),
+                unguarded: false,
             }));
             return;
         };
@@ -584,6 +585,7 @@ impl TurnRun {
                     .clone()
                     .unwrap_or_else(|| "claude result is_error".to_owned()),
                 rate_limited: turn_state.rate_limited(),
+                unguarded: false,
             }));
             return;
         }
