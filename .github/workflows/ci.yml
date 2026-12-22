@@ -22,3 +22,11 @@ jobs:
       - run: cargo build --locked
       - run: cargo nextest run --locked --profile ci
       - run: cargo nextest run --locked --profile ci --test daemon_windows --run-ignored only
+  pi-extension:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: npx --yes node@24 --test extensions/pi/agent-sidekick.test.ts
