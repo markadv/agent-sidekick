@@ -778,19 +778,23 @@ fn decide_and_report(shared: &Shared, request: &PermissionRequest) -> Permission
     decision
 }
 
+pub(crate) fn deny_text(request: &PermissionRequest, decision: &PermissionDecision) -> String {
+    let subject = request
+        .command
+        .clone()
+        .unwrap_or_else(|| request.paths.clone().unwrap_or_default().join(", "));
+    let severity = severity_name(decision.severity.unwrap_or(BlockSeverity::Soft));
+    format!(
+        "{severity} BLOCK — {} denied by bridge policy ({}): {subject}",
+        request.kind.as_str(),
+        decision.reason
+    )
+}
+
 fn report_deny(shared: &Shared, request: &PermissionRequest, decision: &PermissionDecision) {
     if decision.outcome == PermissionOutcome::Deny {
-        let subject = request
-            .command
-            .clone()
-            .unwrap_or_else(|| request.paths.clone().unwrap_or_default().join(", "));
-        let severity = severity_name(decision.severity.unwrap_or(BlockSeverity::Soft));
         if let Some(on_blocked) = &shared.on_blocked {
-            on_blocked(format!(
-                "{severity} BLOCK — {} denied by bridge policy ({}): {subject}",
-                request.kind.as_str(),
-                decision.reason
-            ));
+            on_blocked(deny_text(request, decision));
         }
     }
 }

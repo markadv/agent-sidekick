@@ -52,6 +52,8 @@ pub struct Adapter {
     pub model_flag: String,
     pub default_model: Option<String>,
     pub account: Option<String>,
+    /// The agent never asks for permission, so its lane is held behind the policy hook.
+    pub hook_gate: bool,
     /// When set, a lane may run only a model this matches, so a paid model can never be asked for.
     pub allowed_models: Option<Regex>,
     pub usage_limit_patterns: Vec<Regex>,
@@ -166,6 +168,15 @@ fn to_adapter(entry: &Value, index: usize, source: &str) -> Result<Adapter, Stri
         None
     };
 
+    let hook_gate = match record.get("hook_gate") {
+        None => false,
+        Some(Value::Bool(_)) if transport != Transport::Acp => {
+            return Err(format!("{where_} \"hook_gate\" is only for transport acp"));
+        }
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(format!("{where_} \"hook_gate\" must be true or false")),
+    };
+
     let allowed_models = if record.contains_key("allowed_models") {
         let pattern = require_string(record, "allowed_models", &where_)?;
         let regex = Regex::new(pattern).map_err(|_| {
@@ -235,6 +246,7 @@ fn to_adapter(entry: &Value, index: usize, source: &str) -> Result<Adapter, Stri
         model_flag,
         default_model,
         account,
+        hook_gate,
         allowed_models,
         usage_limit_patterns,
         idle_stop_ms,
@@ -374,6 +386,7 @@ mod tests {
             model_flag: model_flag.to_owned(),
             default_model: None,
             account: None,
+            hook_gate: false,
             allowed_models: None,
             usage_limit_patterns: Vec::new(),
             idle_stop_ms: None,
@@ -464,6 +477,51 @@ mod tests {
             let file = write_adapters(&json!([entry]));
             assert!(load_error(&file).contains("idle_stop_ms"));
         }
+    }
+
+    #[test]
+    fn hook_gate_defaults_to_false() {
+        let file = write_adapters(&json!([devin_entry()]));
+        let adapters = load_adapters(Some(&file)).unwrap();
+
+        assert!(!adapters[0].hook_gate);
+    }
+
+    #[test]
+    fn hook_gate_true_is_read_on_an_acp_adapter() {
+        let entry = with_field(devin_entry(), "hook_gate", json!(true));
+        let file = write_adapters(&json!([entry]));
+        let adapters = load_adapters(Some(&file)).unwrap();
+
+        assert!(adapters[0].hook_gate);
+    }
+
+    #[test]
+    fn hook_gate_on_cli_resume_is_rejected() {
+        let entry = with_field(cli_resume_entry("claude"), "hook_gate", json!(true));
+        let file = write_adapters(&json!([entry]));
+
+        assert_eq!(
+            load_error(&file),
+            format!(
+                "adapters at {}: entry 0 \"hook_gate\" is only for transport acp",
+                file.display()
+            )
+        );
+    }
+
+    #[test]
+    fn a_string_hook_gate_is_rejected() {
+        let entry = with_field(devin_entry(), "hook_gate", json!("true"));
+        let file = write_adapters(&json!([entry]));
+
+        assert_eq!(
+            load_error(&file),
+            format!(
+                "adapters at {}: entry 0 \"hook_gate\" must be true or false",
+                file.display()
+            )
+        );
     }
 
     #[test]

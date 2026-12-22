@@ -142,6 +142,7 @@ mod tests {
             model_flag: model_flag.to_owned(),
             default_model: None,
             account: None,
+            hook_gate: false,
             allowed_models: None,
             usage_limit_patterns: Vec::new(),
             idle_stop_ms: None,

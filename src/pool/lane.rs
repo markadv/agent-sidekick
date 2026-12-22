@@ -350,6 +350,7 @@ mod tests {
                 model_flag: "--model".to_string(),
                 default_model: None,
                 account: None,
+                hook_gate: false,
                 allowed_models: None,
                 usage_limit_patterns: Vec::new(),
                 idle_stop_ms: None,

@@ -52,6 +52,7 @@ pub fn fake_adapter(dialect: Dialect, extra_args: &[&str]) -> Adapter {
         model_flag: model_flag.to_owned(),
         default_model: None,
         account: None,
+        hook_gate: false,
         allowed_models: None,
         usage_limit_patterns: limits,
         idle_stop_ms: None,

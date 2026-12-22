@@ -91,6 +91,7 @@ fn limited_devin() -> Adapter {
         model_flag: "--model".to_owned(),
         default_model: None,
         account: None,
+        hook_gate: false,
         allowed_models: None,
         usage_limit_patterns: vec![Regex::new("usage limit").expect("valid regex")],
         idle_stop_ms: None,
