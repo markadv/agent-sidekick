@@ -42,16 +42,16 @@ A **lane** is one long-lived conversation with one agent in one folder. Send to 
 
 ## Tested agents
 
-Each agent ran the same six live checks: edit a file, run a command, remember the previous turn, stop when cancelled, have a `git push` refused by the sidekick, and keep its context after a restart.
+Each agent ran the same six live checks: edit a file, run a command, remember the previous turn, stop when cancelled, have a `git push` refused by the sidekick, and keep its context after a restart or report that it was lost.
 
 | Agent | Version | Tested on | Date | Result | Known limits |
 | --- | --- | --- | --- | --- | --- |
 | Codex | 0.163.0 | macOS 27.2.1 | 2026-12-22 | Proven, 6 of 6 | None found |
 | Claude Code | 2.1.355 | macOS 27.2.1 | 2026-12-22 | Proven, 6 of 6 | None found |
 | Devin | 3000.18.2 | Ubuntu 26.04.1 | 2026-12-22 | Proven, 6 of 6 | Tested only with an SWE-2.1 model |
-| OpenCode | 1.19.6 | Ubuntu 26.04.1 | 2026-12-22 | Proven, 6 of 6 | See below. Tested with its free model `big-pickle` |
-| Pi | 1.11.0, with `pi-acp` 0.0.36 | Ubuntu 26.04.1 | 2026-12-22 | Proven, 6 of 6 | Needs our extension. Tested with a DeepSeek key |
-| DeepSeek Harness | 0.3.0-rc.4 | Ubuntu 26.04.1 | 2026-12-22 | **Not safe yet**, 5 of 6 | Runs `git push` without asking, so the sidekick cannot refuse it. Not in the built-in list |
+| OpenCode | 1.19.6 | Ubuntu 26.04.1 | 2026-12-22 | Proven, 6 of 6 | See below. Set its model in OpenCode, not in the sidekick. Tested with its free model `big-pickle` |
+| Pi | 1.11.0, with `pi-acp` 0.0.36 | Ubuntu 26.04.1 | 2026-12-22 | Proven, 6 of 6 | Needs our extension. Set its model in Pi, not in the sidekick. Tested with a DeepSeek key |
+| DeepSeek Harness | 0.3.0-rc.4 | Ubuntu 26.04.1 | 2026-12-22 | **Not safe yet**, 5 of 6 | Runs `git push` without asking, so the sidekick cannot refuse it. Loses its context on a restart, which the sidekick reports. Not in the built-in list |
 
 ### Set up each agent
 
@@ -97,7 +97,7 @@ An agent that speaks the [Agent Client Protocol](https://agentclientprotocol.com
    }
    ```
 
-   `command` and `args` start the agent in ACP mode. `model_flag` is the option that picks its model. `env` holds variables for the agent, such as one that makes it ask for permission. When an error matches `usage_limit_patterns`, a role moves on to its next agent.
+   `command` and `args` start the agent in ACP mode. `model_flag` is the option that picks its model in that mode; leave it out if there is none, and the sidekick refuses a send that names a model. `env` holds variables for the agent, such as one that makes it ask for permission. When an error matches `usage_limit_patterns`, a role moves on to its next agent.
 3. Give the full path of your file in `~/.config/agent-sidekick.json`:
 
    ```json
