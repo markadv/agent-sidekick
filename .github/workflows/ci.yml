@@ -21,3 +21,4 @@ jobs:
           tool: nextest
       - run: cargo build --locked
       - run: cargo nextest run --locked --profile ci
+      - run: cargo nextest run --locked --profile ci --test daemon_windows --run-ignored only

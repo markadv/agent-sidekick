@@ -66,6 +66,7 @@ async fn the_serve_listener_refuses_a_taken_pipe_name() {
 }
 
 #[test]
+#[ignore = "rewrites the real user PATH; CI runs it on a throwaway runner"]
 fn install_path_update_preserves_the_registry_kind_and_expansion() {
     let script = r##"
 $ErrorActionPreference = 'Stop'
