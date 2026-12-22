@@ -10,8 +10,9 @@ use std::task::{Context, Poll};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     CancelNotification, ClientCapabilities, ContentBlock, FileSystemCapabilities, Implementation,
-    InitializeRequest, LoadSessionRequest, NewSessionRequest, PromptRequest, ReadTextFileRequest,
-    RequestPermissionRequest, SessionId, TextContent, WriteTextFileRequest,
+    InitializeRequest, LoadSessionRequest, NewSessionRequest, PermissionOption,
+    PermissionOptionKind, PromptRequest, ReadTextFileRequest, RequestPermissionRequest, SessionId,
+    TextContent, WriteTextFileRequest,
 };
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::{
@@ -49,8 +50,6 @@ pub struct AcpClient {
 }
 
 const MAX_REMEMBERED_TOOL_CALLS: usize = 200;
-const APPROVE_OPTION_ID: &str = "allow_once";
-const DENY_OPTION_ID: &str = "reject_once";
 const EDITABLE_COMMAND_META: &str = "cognition.ai/editableCommand";
 const SESSION_UPDATE_METHOD: &str = "session/update";
 const REQUEST_PERMISSION_METHOD: &str = "session/request_permission";
@@ -753,18 +752,23 @@ fn answer_permission(
     }
     let (permission_request, decision) = judged.expect("permission_requests yields at least one");
     report_deny(shared, &permission_request, &decision);
-    let option_id = match decision.outcome {
-        PermissionOutcome::Approve => APPROVE_OPTION_ID,
-        PermissionOutcome::Deny => DENY_OPTION_ID,
-    };
-    let offered = request
-        .options
-        .iter()
-        .any(|option| option.option_id.0.as_ref() == option_id);
-    if !offered {
-        return json!({ "outcome": { "outcome": "cancelled" } });
+    match option_for(&request.options, decision.outcome) {
+        Some(option_id) => json!({ "outcome": { "outcome": "selected", "optionId": option_id } }),
+        None => json!({ "outcome": { "outcome": "cancelled" } }),
     }
-    json!({ "outcome": { "outcome": "selected", "optionId": option_id } })
+}
+
+/// The id of the one-time option for this outcome. The agent picks its own ids, so only the kind
+/// says what an option does. A permanent option is never chosen: the policy judges every command.
+pub(crate) fn option_for(options: &[PermissionOption], outcome: PermissionOutcome) -> Option<String> {
+    let wanted = match outcome {
+        PermissionOutcome::Approve => PermissionOptionKind::AllowOnce,
+        PermissionOutcome::Deny => PermissionOptionKind::RejectOnce,
+    };
+    options
+        .iter()
+        .find(|option| option.kind == wanted)
+        .map(|option| option.option_id.0.to_string())
 }
 
 /// Runs the bridge policy on a request and reports a deny through on_blocked.

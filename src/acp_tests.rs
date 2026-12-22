@@ -3,13 +3,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use agent_client_protocol::v1::schema::{PermissionOption, PermissionOptionKind};
 use agent_client_protocol::Error as AcpError;
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::process::Command;
 use tokio::time::timeout;
 
-use crate::acp::{acp_error_text, connect_acp, AcpClient, AcpDecide, AcpOptions};
+use crate::acp::{acp_error_text, connect_acp, option_for, AcpClient, AcpDecide, AcpOptions};
 use crate::agent_client::{AgentClient, OnBlocked, OnUpdate, PromptOutcome};
 use crate::cli::resume_test_support::bin;
 use crate::policy::{decide_permission, PolicyContext};
@@ -585,4 +586,25 @@ async fn a_prompt_response_without_a_stop_reason_rejects() {
         .expect_err("prompt rejects");
     assert_eq!(error.message, "devin sent a prompt response with no stopReason");
     client.close().await;
+}
+
+fn permission_option(id: &str, kind: PermissionOptionKind) -> PermissionOption {
+    PermissionOption::new(id.to_owned(), id.to_owned(), kind)
+}
+
+#[test]
+fn a_permission_answer_is_chosen_by_kind_not_by_id() {
+    let options = [
+        permission_option("always", PermissionOptionKind::AllowAlways),
+        permission_option("once", PermissionOptionKind::AllowOnce),
+        permission_option("reject", PermissionOptionKind::RejectOnce),
+    ];
+    assert_eq!(option_for(&options, PermissionOutcome::Approve).as_deref(), Some("once"));
+    assert_eq!(option_for(&options, PermissionOutcome::Deny).as_deref(), Some("reject"));
+}
+
+#[test]
+fn a_permanent_approval_is_never_chosen() {
+    let options = [permission_option("allow_once", PermissionOptionKind::AllowAlways)];
+    assert_eq!(option_for(&options, PermissionOutcome::Approve), None);
 }
