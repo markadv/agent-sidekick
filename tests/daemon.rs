@@ -422,3 +422,11 @@ async fn status_without_a_server_prints_not_running() {
     assert_eq!(String::from_utf8(output.stdout).expect("status stdout is UTF-8").trim(), "not running");
     assert_eq!(output.status.code(), Some(1));
 }
+
+#[test]
+fn pi_extension_prints_the_extension_source() {
+    let output = Command::new(sidekick_bin()).arg("pi-extension").output().expect("pi-extension runs");
+    assert!(output.status.success(), "{output:?}");
+    let source = include_str!("../extensions/pi/agent-sidekick.ts");
+    assert_eq!(String::from_utf8(output.stdout).expect("the source is UTF-8"), source);
+}

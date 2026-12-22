@@ -40,6 +40,8 @@ enum Command {
         force: bool,
     },
     PolicyHook,
+    /// Print the Pi extension that asks the policy before each tool; save it in Pi's extensions folder.
+    PiExtension,
     /// Herdr sub-agent watcher for one run; `hc run` starts it, not a person.
     Watch {
         #[arg(long)]
@@ -89,6 +91,7 @@ fn main() {
         Command::Status => std::process::exit(daemon::control::run_status()),
         Command::Restart { force } => std::process::exit(daemon::control::run_restart(force)),
         Command::PolicyHook => std::process::exit(policy::hook::run_from_process()),
+        Command::PiExtension => print!("{}", include_str!("../extensions/pi/agent-sidekick.ts")),
         Command::Watch { socket, token, app } => std::process::exit(watch::run_watch(&socket, &token, app.as_deref())),
     }
 }
