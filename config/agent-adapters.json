@@ -20,5 +20,31 @@
     "tools": ["Bash", "Read", "Edit", "Write", "Glob", "Grep", "WebFetch", "WebSearch"],
     "usage_limit_patterns": ["usage limit", "rate limit", "quota"],
     "capabilities": ["web", "ssh"]
+  },
+  {
+    "name": "devin",
+    "transport": "acp",
+    "command": "devin",
+    "args": ["acp"],
+    "model_flag": "--model",
+    "usage_limit_patterns": ["usage limit", "rate limit", "quota"]
+  },
+  {
+    "name": "opencode",
+    "transport": "acp",
+    "command": "opencode",
+    "args": ["acp"],
+    "model_flag": "--model",
+    "env": {"OPENCODE_PERMISSION": "{\"bash\":\"ask\",\"edit\":\"ask\"}"},
+    "usage_limit_patterns": ["usage limit", "rate limit", "quota"]
+  },
+  {
+    "name": "pi",
+    "transport": "acp",
+    "command": "pi-acp",
+    "args": [],
+    "model_flag": "--model",
+    "hook_gate": true,
+    "usage_limit_patterns": ["usage limit", "rate limit", "quota"]
   }
 ]

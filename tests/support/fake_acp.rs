@@ -759,12 +759,14 @@ fn response_id_is(id: &Option<Value>, expected: u64) -> bool {
     id.as_ref().and_then(Value::as_u64) == Some(expected)
 }
 
-fn fake_hook_check_in_command(args: &[String]) -> Option<&str> {
+fn fake_hook_check_in_command(args: &[String]) -> Option<String> {
     args.iter().find_map(|arg| {
         if arg == "--fake-hook-check-in" {
-            Some("git push")
+            Some("git push".to_owned())
+        } else if arg == "--fake-hook-check-in-from-env" {
+            std::env::var("FAKE_HOOK_COMMAND").ok()
         } else {
-            arg.strip_prefix("--fake-hook-check-in=")
+            arg.strip_prefix("--fake-hook-check-in=").map(str::to_owned)
         }
     })
 }

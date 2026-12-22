@@ -143,6 +143,7 @@ mod tests {
             default_model: None,
             account: None,
             hook_gate: false,
+            env: Default::default(),
             allowed_models: None,
             usage_limit_patterns: Vec::new(),
             idle_stop_ms: None,

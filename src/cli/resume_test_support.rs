@@ -53,6 +53,7 @@ pub fn fake_adapter(dialect: Dialect, extra_args: &[&str]) -> Adapter {
         default_model: None,
         account: None,
         hook_gate: false,
+        env: Default::default(),
         allowed_models: None,
         usage_limit_patterns: limits,
         idle_stop_ms: None,

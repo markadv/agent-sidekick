@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -54,6 +54,8 @@ pub struct Adapter {
     pub account: Option<String>,
     /// The agent never asks for permission, so its lane is held behind the policy hook.
     pub hook_gate: bool,
+    /// Variables set for the agent's process, such as the ones that make it ask for permission.
+    pub env: BTreeMap<String, String>,
     /// When set, a lane may run only a model this matches, so a paid model can never be asked for.
     pub allowed_models: Option<Regex>,
     pub usage_limit_patterns: Vec<Regex>,
@@ -177,6 +179,15 @@ fn to_adapter(entry: &Value, index: usize, source: &str) -> Result<Adapter, Stri
         Some(_) => return Err(format!("{where_} \"hook_gate\" must be true or false")),
     };
 
+    let env = match record.get("env") {
+        None => BTreeMap::new(),
+        Some(_) if transport != Transport::Acp => {
+            return Err(format!("{where_} \"env\" is only for transport acp"));
+        }
+        Some(value) => serde_json::from_value(value.clone())
+            .map_err(|_| format!("{where_} \"env\" must be an object of strings"))?,
+    };
+
     let allowed_models = if record.contains_key("allowed_models") {
         let pattern = require_string(record, "allowed_models", &where_)?;
         let regex = Regex::new(pattern).map_err(|_| {
@@ -247,6 +258,7 @@ fn to_adapter(entry: &Value, index: usize, source: &str) -> Result<Adapter, Stri
         default_model,
         account,
         hook_gate,
+        env,
         allowed_models,
         usage_limit_patterns,
         idle_stop_ms,
@@ -402,11 +414,11 @@ mod tests {
     }
 
     #[test]
-    fn the_repo_adapter_file_has_codex_first_and_claude_second_both_on_cli_resume() {
+    fn the_repo_adapter_file_has_codex_first_and_claude_second_then_the_proven_acp_agents() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/config/agent-adapters.json");
         let adapters = load_adapters(Some(Path::new(path))).unwrap();
 
-        assert_eq!(adapters.len(), 2);
+        assert_eq!(adapters.len(), 5);
 
         let codex = &adapters[0];
         assert_eq!(codex.name, "codex");
@@ -432,12 +444,34 @@ mod tests {
             pattern_sources(&claude.usage_limit_patterns),
             vec!["usage limit", "rate limit", "quota"]
         );
+
+        let acp: Vec<_> = adapters[2..].iter().map(|agent| (agent.name.as_str(), agent.transport)).collect();
+        assert_eq!(acp, vec![("devin", Transport::Acp), ("opencode", Transport::Acp), ("pi", Transport::Acp)]);
+    }
+
+    #[test]
+    fn the_shipped_agents_that_would_not_ask_are_made_to() {
+        let adapters = load_adapters(None).unwrap();
+        let named = |name: &str| adapters.iter().find(|agent| agent.name == name).unwrap();
+        let permission: Value = serde_json::from_str(&named("opencode").env["OPENCODE_PERMISSION"]).unwrap();
+        assert_eq!(permission, json!({ "bash": "ask", "edit": "ask" }));
+        assert!(named("pi").hook_gate);
+    }
+
+    #[test]
+    fn env_is_an_object_of_strings_for_acp_only() {
+        let load = |entry: Value| load_adapters(Some(&write_adapters(&json!([entry]))));
+        let set = load(with_field(devin_entry(), "env", json!({ "A": "b" }))).unwrap();
+        assert_eq!(set[0].env["A"], "b");
+        assert!(load(with_field(devin_entry(), "env", json!({ "A": 1 }))).unwrap_err().contains("object of strings"));
+        let cli = with_field(with_field(devin_entry(), "transport", json!("cli-resume")), "dialect", json!("codex"));
+        assert!(load(with_field(cli, "env", json!({}))).unwrap_err().contains("only for transport acp"));
     }
 
     #[test]
     fn shipped_adapters_parse() {
         let adapters = load_adapters(None).unwrap();
-        assert_eq!(adapters.len(), 2);
+        assert_eq!(adapters.len(), 5);
         assert_eq!(adapters[0].name, "codex");
     }
 

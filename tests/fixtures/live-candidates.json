@@ -77,7 +77,10 @@
       "usage limit",
       "rate limit",
       "quota"
-    ]
+    ],
+    "env": {
+      "OPENCODE_PERMISSION": "{\"bash\":\"ask\",\"edit\":\"ask\"}"
+    }
   },
   {
     "name": "deepseek",

@@ -39,6 +39,7 @@ pub async fn create_transport_client(
             let mut command = tokio::process::Command::new(&adapter.command);
             command
                 .args(adapter_args(&adapter, model.as_deref()))
+                .envs(&adapter.env)
                 .current_dir(&cwd)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -250,11 +251,12 @@ mod tests {
             dialect: None,
             claude: ClaudeOptions::default(),
             command: bin("fake-agent").to_string_lossy().into_owned(),
-            args: vec!["acp".to_owned(), "--fake-hook-check-in".to_owned()],
+            args: vec!["acp".to_owned(), "--fake-hook-check-in-from-env".to_owned()],
             model_flag: "--model".to_owned(),
             default_model: None,
             account: None,
             hook_gate: true,
+            env: [("FAKE_HOOK_COMMAND".to_owned(), "git push".to_owned())].into(),
             allowed_models: None,
             usage_limit_patterns: Vec::new(),
             idle_stop_ms: None,
