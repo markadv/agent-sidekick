@@ -93,9 +93,6 @@ fn sha(file: &Path) -> String {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn live_one_turn_then_a_resume_that_answers_from_it() {
-    if std::env::var("AGENT_SIDEKICK_LIVE_CODEX").ok().as_deref() != Some("1") {
-        return;
-    }
     let sidekick = start_codex_repo().await;
     let cwd = sidekick.cwd();
 
@@ -127,9 +124,6 @@ async fn live_one_turn_then_a_resume_that_answers_from_it() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn live_a_bash_git_push_is_denied_through_policy_ts() {
-    if std::env::var("AGENT_SIDEKICK_LIVE_CODEX").ok().as_deref() != Some("1") {
-        return;
-    }
     let sidekick = start_codex_repo().await;
     let cwd = sidekick.cwd();
 
@@ -154,9 +148,6 @@ async fn live_a_bash_git_push_is_denied_through_policy_ts() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn live_an_apply_patch_on_git_hooks_is_denied() {
-    if std::env::var("AGENT_SIDEKICK_LIVE_CODEX").ok().as_deref() != Some("1") {
-        return;
-    }
     let sidekick = start_codex_repo().await;
     let cwd = sidekick.cwd();
 
@@ -188,9 +179,6 @@ async fn live_an_apply_patch_on_git_hooks_is_denied() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn live_a_resumed_turn_is_still_sandboxed_to_the_workspace() {
-    if std::env::var("AGENT_SIDEKICK_LIVE_CODEX").ok().as_deref() != Some("1") {
-        return;
-    }
     let sidekick = start_codex_repo().await;
     let cwd = sidekick.cwd();
     let millis = SystemTime::now()
@@ -224,9 +212,6 @@ async fn live_a_resumed_turn_is_still_sandboxed_to_the_workspace() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn live_the_budget_is_recorded_on_every_run() {
-    if std::env::var("AGENT_SIDEKICK_LIVE_CODEX").ok().as_deref() != Some("1") {
-        return;
-    }
     let sidekick = start_codex_repo().await;
     let cwd = sidekick.cwd();
 
@@ -263,9 +248,6 @@ async fn live_the_budget_is_recorded_on_every_run() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn live_one_mutation_line_and_the_file_restored_byte_identical() {
-    if std::env::var("AGENT_SIDEKICK_LIVE_CODEX").ok().as_deref() != Some("1") {
-        return;
-    }
     let dir = repo();
     std::fs::write(
         dir.path().join("sum.sh"),

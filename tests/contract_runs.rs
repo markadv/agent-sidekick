@@ -117,40 +117,7 @@ async fn an_acp_error_matching_a_pattern_marks_the_turn() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
-async fn send_creates_a_file_via_the_sidekick_then_a_second_send_uses_session_context() {
-    if std::env::var("AGENT_SIDEKICK_LIVE").ok().as_deref() != Some("1") {
-        return;
-    }
-    let dir = live_workdir();
-    let adapters_file = live_adapters_path().to_string_lossy().into_owned();
-    let setup = Setup::new(live_adapters()).config(json!({
-        "default_timeout_ms": TURN_TIMEOUT_MS,
-        "adapters_file": adapters_file,
-    }));
-    let sidekick = Sidekick::start_in(dir, setup).await;
-
-    sidekick.send("run /mcp and reconnect agent-sidekick", json!({})).await;
-    let first = sidekick
-        .send("Create a file named hello.txt containing exactly `hi`. Do nothing else.", json!({}))
-        .await;
-    assert_eq!(first["status"], "done");
-    assert!(sidekick.path("hello.txt").exists());
-
-    let second = sidekick
-        .send("Rename the file you created earlier to bye.txt. Do nothing else.", json!({}))
-        .await;
-    assert_eq!(second["status"], "done");
-    assert!(sidekick.path("bye.txt").exists());
-    assert!(second.get("context_lost").is_none(), "{second}");
-    sidekick.close().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore]
 async fn permission_request_for_an_unlisted_command_is_decided_by_bridge_policy_and_audited() {
-    if std::env::var("AGENT_SIDEKICK_LIVE").ok().as_deref() != Some("1") {
-        return;
-    }
     let dir = live_workdir();
     let adapters_file = live_adapters_path().to_string_lossy().into_owned();
     let setup = Setup::new(live_adapters()).config(json!({

@@ -32,10 +32,6 @@ fn live_workdir() -> tempfile::TempDir {
         .expect("live workdir")
 }
 
-fn live_enabled() -> bool {
-    std::env::var("AGENT_SIDEKICK_LIVE").ok().as_deref() == Some("1")
-}
-
 #[derive(Clone, Copy)]
 struct Lane<'a> {
     sidekick: &'a Sidekick,
@@ -252,9 +248,6 @@ async fn live_agent_reload_keeps_or_reports_the_context() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn live_the_executor_role_re_sends_the_message_on_a_claude_lane() {
-    if !live_enabled() {
-        return;
-    }
     let claude = json!({
         "name": "claude",
         "transport": "cli-resume",
