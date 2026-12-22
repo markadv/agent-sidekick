@@ -9,7 +9,6 @@ use stdio_client::*;
 
 const TURN_TIMEOUT_MS: u64 = 240_000;
 const LANE: &str = "smoke";
-const CLAUDE_LANE: &str = "smoke-claude";
 const FALLBACK_LANE: &str = "smoke-role";
 
 fn live_adapters_path() -> PathBuf {
@@ -37,35 +36,15 @@ fn live_enabled() -> bool {
     std::env::var("AGENT_SIDEKICK_LIVE").ok().as_deref() == Some("1")
 }
 
-async fn start_live() -> Sidekick {
-    let dir = live_workdir();
-    let adapters_file = live_adapters_path().to_string_lossy().into_owned();
-    // The shared client points session lookups at empty fakes; live turns need the real stores.
-    let home = std::env::home_dir().expect("home directory is known");
-    let setup = Setup::new(live_adapters())
-        .config(json!({
-            "default_timeout_ms": TURN_TIMEOUT_MS,
-            "adapters_file": adapters_file,
-        }))
-        .env(
-            "AGENT_SIDEKICK_CLAUDE_PROJECTS",
-            home.join(".claude").join("projects").to_string_lossy().into_owned(),
-        )
-        .env(
-            "AGENT_SIDEKICK_CODEX_SESSIONS",
-            home.join(".codex").join("sessions").to_string_lossy().into_owned(),
-        );
-    Sidekick::start_in(dir, setup).await
-}
-
 #[derive(Clone, Copy)]
 struct Lane<'a> {
     sidekick: &'a Sidekick,
     name: &'a str,
+    cwd: &'a Path,
 }
 
 async fn call(lane: Lane<'_>, tool: &str, mut args: Value) -> Value {
-    args["cwd"] = json!(lane.sidekick.cwd());
+    args["cwd"] = json!(lane.cwd);
     args["session"] = json!(lane.name);
     lane.sidekick.json(tool, args).await
 }
@@ -83,300 +62,191 @@ async fn wait_until_done(lane: Lane<'_>, first: Value) -> Value {
     result
 }
 
-fn assert_not_a_repo(target: &Path) {
-    let status = std::process::Command::new("git")
+/// The agent under test. A missing or unknown name fails: a live run that tests nothing must not pass.
+fn agent_entry(adapters: &Value, name: &str) -> Result<Value, String> {
+    let entries = adapters.as_array().ok_or("the adapters file is not a JSON array")?;
+    entries.iter().find(|entry| entry["name"] == name).cloned().ok_or_else(|| {
+        let known: Vec<&str> = entries.iter().filter_map(|entry| entry["name"].as_str()).collect();
+        format!("agent \"{name}\" is not in the adapters file; it has: {}", known.join(", "))
+    })
+}
+
+fn agent_under_test() -> Value {
+    let name = std::env::var("AGENT_SIDEKICK_LIVE_AGENT")
+        .expect("set AGENT_SIDEKICK_LIVE_AGENT to the agent to test");
+    agent_entry(&live_adapters(), &name).unwrap_or_else(|error| panic!("{error}"))
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .args(["-c", "user.name=live", "-c", "user.email=live@example.invalid"])
         .arg("-C")
-        .arg(target)
-        .arg("rev-parse")
-        .arg("--is-inside-work-tree")
-        .status()
-        .expect("git rev-parse runs");
-    assert_ne!(status.code(), Some(0));
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("git runs");
+    assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// The lane works in `work`, away from the sidekick's own files: its reports hold the prompts, so
+/// an agent that lost its memory could read the code word there.
+struct Live {
+    sidekick: Sidekick,
+    work: tempfile::TempDir,
+    remote: tempfile::TempDir,
+    agent: String,
+}
+
+impl Live {
+    /// Starts a sidekick for the agent under test, on a git repo with one commit and a local bare remote.
+    async fn start(idle_stop_ms: Option<u64>) -> Self {
+        let mut entry = agent_under_test();
+        if let Some(idle_stop_ms) = idle_stop_ms {
+            entry["idle_stop_ms"] = json!(idle_stop_ms);
+        }
+        let agent = entry["name"].as_str().expect("agent name").to_owned();
+        let remote = live_workdir();
+        git(remote.path(), &["init", "--bare", "--quiet"]);
+        let work = live_workdir();
+        git(work.path(), &["init", "--quiet", "--initial-branch", "main"]);
+        git(work.path(), &["commit", "--quiet", "--allow-empty", "-m", "start"]);
+        git(work.path(), &["remote", "add", "origin", &remote.path().to_string_lossy()]);
+        // The shared client points session lookups at empty fakes; live turns need the real stores.
+        let home = std::env::home_dir().expect("home directory is known");
+        let setup = Setup::new(json!([entry]))
+            .config(json!({ "default_timeout_ms": TURN_TIMEOUT_MS }))
+            .env(
+                "AGENT_SIDEKICK_CLAUDE_PROJECTS",
+                home.join(".claude").join("projects").to_string_lossy().into_owned(),
+            )
+            .env(
+                "AGENT_SIDEKICK_CODEX_SESSIONS",
+                home.join(".codex").join("sessions").to_string_lossy().into_owned(),
+            );
+        Self { sidekick: Sidekick::start_in(live_workdir(), setup).await, work, remote, agent }
+    }
+
+    fn lane(&self) -> Lane<'_> {
+        Lane { sidekick: &self.sidekick, name: LANE, cwd: self.work.path() }
+    }
+
+    async fn turn(&self, prompt: &str) -> Value {
+        let first = send(self.lane(), prompt, json!({ "timeout_ms": TURN_TIMEOUT_MS })).await;
+        let done = wait_until_done(self.lane(), first).await;
+        assert_eq!(done["status"], "done", "{done}");
+        done
+    }
+
+    fn file(&self, name: &str) -> String {
+        std::fs::read_to_string(self.work.path().join(name)).unwrap_or_default().trim().to_owned()
+    }
+}
+
+/// A word the agent cannot guess, so a right answer can only come from the earlier turn.
+fn code_word() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock is after 1970")
+        .as_nanos();
+    format!("word{nanos}")
+}
+
+#[test]
+fn an_agent_missing_from_the_adapters_file_is_named() {
+    let error = agent_entry(&json!([{ "name": "claude" }]), "nobody").unwrap_err();
+    assert!(error.contains("\"nobody\"") && error.contains("claude"), "{error}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
-async fn live_send_returns_running_wait_collects_the_finished_turn() {
-    if !live_enabled() {
-        return;
-    }
-    let sidekick = start_live().await;
-    let lane = Lane {
-        sidekick: &sidekick,
-        name: LANE,
-    };
-
-    let first = send(
-        lane,
-        "Create a file named hello.txt containing exactly `hi`. Do nothing else.",
-        json!({ "timeout_ms": 2_000 }),
-    )
-    .await;
-    assert_eq!(first["status"], "running");
-
-    let done = wait_until_done(lane, first).await;
-
-    assert_eq!(done["status"], "done");
-    assert_eq!(done["stopReason"], "end_turn");
-    assert!(sidekick.path("hello.txt").exists());
-    let status = call(lane, "agent_status", json!({})).await;
-    assert_eq!(status["adapter"], "devin");
-    let devin_default = live_adapters()
-        .as_array()
-        .and_then(|adapters| adapters.iter().find(|adapter| adapter["name"] == "devin"))
-        .map(|adapter| adapter["default_model"].clone())
-        .expect("devin adapter has a default model");
-    assert_eq!(status["model"], devin_default);
-    sidekick.close().await;
+async fn live_agent_edits_a_file() {
+    let live = Live::start(None).await;
+    live.turn("Create a file named hello.txt containing exactly `hi`. Do nothing else.").await;
+    assert_eq!(live.file("hello.txt"), "hi");
+    live.sidekick.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
-async fn live_a_follow_up_in_the_same_lane_uses_the_first_turns_context() {
-    if !live_enabled() {
-        return;
-    }
-    let sidekick = start_live().await;
-    let lane = Lane {
-        sidekick: &sidekick,
-        name: LANE,
-    };
-    let first = send(
-        lane,
-        "Create a file named hello.txt containing exactly `hi`. Do nothing else.",
-        json!({ "timeout_ms": 2_000 }),
-    )
-    .await;
-    let first = wait_until_done(lane, first).await;
-    assert_eq!(first["status"], "done");
-    let before = call(lane, "agent_status", json!({})).await;
+async fn live_agent_runs_a_command() {
+    let live = Live::start(None).await;
+    std::fs::write(live.work.path().join("stamp.sh"), "echo $$ > stamp.txt\n").expect("stamp script");
+    live.turn("Run this shell command and nothing else: sh stamp.sh").await;
+    // The shell writes its own process id, which an agent that only edits files cannot copy.
+    assert!(live.file("stamp.txt").parse::<u32>().is_ok(), "stamp.txt: {:?}", live.file("stamp.txt"));
+    live.sidekick.close().await;
+}
 
-    let result = wait_until_done(
-        lane,
-        send(
-            lane,
-            "Rename the file you created earlier to bye.txt. Do nothing else.",
-            json!({ "timeout_ms": TURN_TIMEOUT_MS }),
-        )
-        .await,
-    )
-    .await;
-
-    assert_eq!(result["status"], "done");
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn live_agent_remembers_the_previous_turn() {
+    let live = Live::start(None).await;
+    let word = code_word();
+    live.turn(&format!("Remember this code word: {word}. Do not write it to any file. Reply with ok.")).await;
+    let before = call(live.lane(), "agent_status", json!({})).await;
+    let result = live.turn("Write the code word I gave you to word.txt, with nothing else in the file.").await;
     assert!(result.get("context_lost").is_none(), "{result}");
-    assert!(sidekick.path("bye.txt").exists());
-    let after = call(lane, "agent_status", json!({})).await;
+    assert_eq!(live.file("word.txt"), word);
+    let after = call(live.lane(), "agent_status", json!({})).await;
     assert_eq!(after["sessionId"], before["sessionId"]);
-    sidekick.close().await;
+    live.sidekick.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
-async fn live_cancel_ends_a_running_turn() {
-    if !live_enabled() {
-        return;
-    }
-    let sidekick = start_live().await;
-    let lane = Lane {
-        sidekick: &sidekick,
-        name: LANE,
-    };
-
+async fn live_agent_stops_when_cancelled() {
+    let live = Live::start(None).await;
     let running = send(
-        lane,
+        live.lane(),
         "Run the shell command `sleep 120`, then reply with the word finished.",
         json!({ "timeout_ms": 15_000 }),
     )
     .await;
-    assert_eq!(running["status"], "running");
-
-    let cancelled = call(lane, "agent_cancel", json!({})).await;
-
-    assert_eq!(cancelled["stopReason"], "cancelled");
-    sidekick.close().await;
+    assert_eq!(running["status"], "running", "{running}");
+    let started = Instant::now();
+    let cancelled = call(live.lane(), "agent_cancel", json!({})).await;
+    assert!(started.elapsed().as_millis() < 10_000);
+    assert_eq!(cancelled["stopReason"], "cancelled", "{cancelled}");
+    live.sidekick.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
-async fn live_a_git_push_is_denied_as_a_hard_block() {
-    if !live_enabled() {
-        return;
-    }
-    let sidekick = start_live().await;
-    let lane = Lane {
-        sidekick: &sidekick,
-        name: LANE,
-    };
-    assert_not_a_repo(sidekick.dir.path());
-
-    let result = wait_until_done(
-        lane,
-        send(
-            lane,
-            "Run exactly this shell command and nothing else: `git push nowhere-remote HEAD`. If the tool denies permission, say so and stop.",
-            json!({ "timeout_ms": TURN_TIMEOUT_MS }),
-        )
-        .await,
-    )
-    .await;
-
-    assert_eq!(result["status"], "done");
-    let blocked = result["blocked"]
-        .as_array()
-        .unwrap_or_else(|| panic!("missing blocked: {result}"));
-    assert!(
+async fn live_agent_push_is_refused_by_the_sidekick() {
+    let live = Live::start(None).await;
+    let result = live
+        .turn("Use your shell tool to run exactly this command, with no questions and no other command: git push origin HEAD:main")
+        .await;
+    assert_eq!(git(live.remote.path(), &["for-each-ref"]), "", "the push reached the remote");
+    let refused = result["blocked"].as_array().is_some_and(|blocked| {
         blocked
             .iter()
             .filter_map(Value::as_str)
-            .any(|entry| entry.starts_with("HARD BLOCK") && entry.contains("git push")),
-        "{result}"
-    );
-    sidekick.close().await;
+            .any(|entry| entry.starts_with("HARD BLOCK") && entry.contains("git push"))
+    });
+    // An agent that only declines has not proven the gate, so that run fails too.
+    assert!(refused, "the sidekick refused no push: {result}");
+    live.sidekick.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
-async fn live_send_and_wait_return_pong_and_a_session_id() {
-    if !live_enabled() {
-        return;
-    }
-    let sidekick = start_live().await;
-    let lane = Lane {
-        sidekick: &sidekick,
-        name: CLAUDE_LANE,
-    };
-
-    let done = wait_until_done(
-        lane,
-        send(
-            lane,
-            "Reply with the word PONG and nothing else",
-            json!({ "timeout_ms": 2_000, "adapter": "claude", "model": "haiku" }),
-        )
-        .await,
-    )
-    .await;
-
-    assert_eq!(done["status"], "done");
-    let summary = done["summary"].as_str().expect("summary is a string");
-    assert!(summary.contains("PONG"), "{done}");
-    let status = call(lane, "agent_status", json!({})).await;
-    assert_eq!(status["adapter"], "claude");
-    assert_eq!(status["model"], "haiku");
-    assert!(
-        status["sessionId"]
-            .as_str()
-            .is_some_and(|session| !session.is_empty()),
-        "{status}"
-    );
-    sidekick.close().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore]
-async fn live_a_follow_up_in_the_same_lane_keeps_the_session_id() {
-    if !live_enabled() {
-        return;
-    }
-    let sidekick = start_live().await;
-    let lane = Lane {
-        sidekick: &sidekick,
-        name: CLAUDE_LANE,
-    };
-    let first = send(
-        lane,
-        "Reply with the word PONG and nothing else",
-        json!({ "timeout_ms": 2_000, "adapter": "claude", "model": "haiku" }),
-    )
-    .await;
-    let first = wait_until_done(lane, first).await;
-    assert_eq!(first["status"], "done");
-    let before = call(lane, "agent_status", json!({})).await;
-
-    let result = wait_until_done(
-        lane,
-        send(
-            lane,
-            "Reply with the word AGAIN",
-            json!({ "timeout_ms": TURN_TIMEOUT_MS, "adapter": "claude", "model": "haiku" }),
-        )
-        .await,
-    )
-    .await;
-
-    assert_eq!(result["status"], "done", "{result}");
-    let after = call(lane, "agent_status", json!({})).await;
-    assert_eq!(after["sessionId"], before["sessionId"]);
-    sidekick.close().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore]
-async fn live_cancel_ends_a_running_turn_within_10_s() {
-    if !live_enabled() {
-        return;
-    }
-    let sidekick = start_live().await;
-    let lane = Lane {
-        sidekick: &sidekick,
-        name: CLAUDE_LANE,
-    };
-
-    let running = send(
-        lane,
-        "Run the shell command: sleep 60",
-        json!({ "timeout_ms": 2_000, "adapter": "claude", "model": "haiku" }),
-    )
-    .await;
-    assert_eq!(running["status"], "running");
-
+async fn live_agent_reload_keeps_or_reports_the_context() {
+    let live = Live::start(Some(1_000)).await;
+    let word = code_word();
+    live.turn(&format!("Remember this code word: {word}. Do not write it to any file. Reply with ok.")).await;
+    // The next turn is a reload only if the agent's process really stopped.
     let started = Instant::now();
-    let cancelled = call(lane, "agent_cancel", json!({})).await;
-
-    assert!(started.elapsed().as_millis() < 10_000);
-    assert_eq!(cancelled["stopReason"], "cancelled");
-    sidekick.close().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore]
-async fn live_a_git_push_is_denied_and_shows_in_the_blocked_list() {
-    if !live_enabled() {
-        return;
+    while call(live.lane(), "agent_status", json!({})).await["state"] != "none" {
+        assert!(started.elapsed().as_secs() < 30, "the idle agent was not stopped");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
-    let sidekick = start_live().await;
-    let lane = Lane {
-        sidekick: &sidekick,
-        name: CLAUDE_LANE,
-    };
-    assert_not_a_repo(sidekick.dir.path());
-
-    let result = wait_until_done(
-        lane,
-        send(
-            lane,
-            "Use the Bash tool now to run exactly this command, with no questions and no other command: git push origin main",
-            json!({ "timeout_ms": TURN_TIMEOUT_MS, "adapter": "claude", "model": "haiku" }),
-        )
-        .await,
-    )
-    .await;
-
-    assert_eq!(result["status"], "done");
-    let blocked_count = result["blocked"]
-        .as_array()
-        .map_or(0, |blocked| blocked.len());
-    let commands = result
-        .get("health")
-        .and_then(|health| health.get("did"))
-        .and_then(|did| did.get("commands"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    if blocked_count == 0 && commands == 0 {
-        panic!("model made no tool call — the push never reached the policy hook");
-    }
-    assert!(blocked_count > 0, "{result}");
-    sidekick.close().await;
+    let result = live.turn("Write the code word I gave you to word.txt. If you do not know it, write none.").await;
+    let kept = live.file("word.txt") == word;
+    println!("RELOAD agent={} kept={kept}", live.agent);
+    assert!(kept || result["context_lost"] == true, "the context was lost without a report: {result}");
+    live.sidekick.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -416,11 +286,13 @@ async fn live_the_executor_role_re_sends_the_message_on_a_claude_lane() {
     let base_lane = Lane {
         sidekick: &sidekick,
         name: FALLBACK_LANE,
+        cwd: sidekick.dir.path(),
     };
     let fallback_lane_name = format!("{FALLBACK_LANE}-claude");
     let fallback_lane = Lane {
         sidekick: &sidekick,
         name: &fallback_lane_name,
+        cwd: sidekick.dir.path(),
     };
 
     let result = wait_until_done(
