@@ -1461,6 +1461,18 @@ mod tests {
         std::env::home_dir().unwrap().to_string_lossy().into_owned()
     }
 
+    #[test]
+    fn the_files_that_make_pi_and_opencode_ask_are_protected() {
+        for file in [".pi/agent/extensions/agent-sidekick.ts", ".pi/agent/settings.json", ".config/opencode/opencode.json"] {
+            let path = format!("{}/{file}", home());
+            let edit = decide_permission(&edit_request(&[&path]), &ctx());
+            assert_eq!(edit.outcome, PermissionOutcome::Deny, "edit {file}");
+            assert_eq!(execute_outcome(&format!("echo x > ~/{file}")), PermissionOutcome::Deny, "shell {file}");
+        }
+        let nearby = format!("{}/.config/other/settings.json", home());
+        assert_eq!(decide_permission(&edit_request(&[&nearby]), &ctx()).outcome, PermissionOutcome::Approve);
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_posix_drive_spelling_resolves_to_a_windows_drive_path() {
