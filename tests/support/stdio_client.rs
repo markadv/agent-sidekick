@@ -191,6 +191,11 @@ pub fn write_setup(dir: &Path, setup: Setup) -> Vec<(String, String)> {
     std::fs::write(dir.join("config.json"), config.to_string()).expect("config file");
     let mut env = vec![
         ("AGENT_SIDEKICK_CONFIG".to_owned(), at("config.json")),
+        // Set in the caller's shell, these would beat the config file written above. Empty counts as unset.
+        ("AGENT_SIDEKICK_ADAPTERS_FILE".to_owned(), String::new()),
+        ("AGENT_SIDEKICK_ROLES_FILE".to_owned(), String::new()),
+        ("AGENT_SIDEKICK_EVENTS_LOG".to_owned(), String::new()),
+        ("AGENT_SIDEKICK_SOCKET".to_owned(), String::new()),
         ("AGENT_SIDEKICK_CLAUDE_PROJECTS".to_owned(), at("claude-projects")),
         ("AGENT_SIDEKICK_CODEX_SESSIONS".to_owned(), at("codex-sessions")),
     ];
