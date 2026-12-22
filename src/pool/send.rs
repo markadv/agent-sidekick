@@ -152,6 +152,15 @@ impl Pool {
             state.remove(&key);
             return Err(Box::new(error_result(error)));
         }
+        if lane.generation == 0 && lane.model.is_some() && lane.adapter.model_flag.is_none() {
+            let error = format!(
+                "adapter {} cannot choose a model; set it in the agent's own settings and send without a model",
+                lane.adapter.name
+            );
+            drop(lane);
+            state.remove(&key);
+            return Err(Box::new(error_result(error)));
+        }
         if let Some(requested_adapter) = options.adapter.as_deref() {
             if requested_adapter != lane.adapter.name {
                 return Err(Box::new(error_result_with_tail(

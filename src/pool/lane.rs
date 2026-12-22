@@ -347,7 +347,7 @@ mod tests {
                 claude: ClaudeOptions::default(),
                 command: "agent".to_string(),
                 args: Vec::new(),
-                model_flag: "--model".to_string(),
+                model_flag: Some("--model".to_string()),
                 default_model: None,
                 account: None,
                 hook_gate: false,

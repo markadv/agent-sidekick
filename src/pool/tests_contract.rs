@@ -88,7 +88,7 @@ fn limited_devin() -> Adapter {
         claude: ClaudeOptions::default(),
         command: bin("fake-agent").to_string_lossy().into_owned(),
         args: vec!["acp".to_owned()],
-        model_flag: "--model".to_owned(),
+        model_flag: Some("--model".to_owned()),
         default_model: None,
         account: None,
         hook_gate: false,

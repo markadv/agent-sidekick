@@ -139,7 +139,7 @@ mod tests {
             claude: ClaudeOptions::default(),
             command: command.to_owned(),
             args: args.iter().map(|argument| (*argument).to_owned()).collect(),
-            model_flag: model_flag.to_owned(),
+            model_flag: Some(model_flag.to_owned()),
             default_model: None,
             account: None,
             hook_gate: false,

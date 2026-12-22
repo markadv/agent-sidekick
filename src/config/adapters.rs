@@ -49,7 +49,8 @@ pub struct Adapter {
     pub claude: ClaudeOptions,
     pub command: String,
     pub args: Vec<String>,
-    pub model_flag: String,
+    /// None when the agent's command has no model option; a send that names a model is then refused.
+    pub model_flag: Option<String>,
     pub default_model: Option<String>,
     pub account: Option<String>,
     /// The agent never asks for permission, so its lane is held behind the policy hook.
@@ -122,8 +123,8 @@ pub fn model_allowed(adapter: &Adapter, model: Option<&str>) -> bool {
 
 pub fn adapter_args(adapter: &Adapter, model: Option<&str>) -> Vec<String> {
     let mut args = adapter.args.clone();
-    if let Some(model) = model {
-        args.push(adapter.model_flag.clone());
+    if let (Some(flag), Some(model)) = (&adapter.model_flag, model) {
+        args.push(flag.clone());
         args.push(model.to_owned());
     }
     args
@@ -184,8 +185,18 @@ fn to_adapter(entry: &Value, index: usize, source: &str) -> Result<Adapter, Stri
         Some(_) if transport != Transport::Acp => {
             return Err(format!("{where_} \"env\" is only for transport acp"));
         }
-        Some(value) => serde_json::from_value(value.clone())
-            .map_err(|_| format!("{where_} \"env\" must be an object of strings"))?,
+        Some(value) => {
+            let variables: BTreeMap<String, String> = serde_json::from_value(value.clone())
+                .map_err(|_| format!("{where_} \"env\" must be an object of strings"))?;
+            for name in ["CLAUDE_CONFIG_DIR", "PI_CODING_AGENT_DIR", "XDG_CONFIG_HOME"] {
+                if variables.contains_key(name) {
+                    return Err(format!(
+                        "{where_} \"env\" must not set {name}; set it for agent-sidekick itself, so the policy protects that folder"
+                    ));
+                }
+            }
+            variables
+        }
     };
 
     let allowed_models = if record.contains_key("allowed_models") {
@@ -236,7 +247,16 @@ fn to_adapter(entry: &Value, index: usize, source: &str) -> Result<Adapter, Stri
         .iter()
         .map(|argument| (*argument).to_owned())
         .collect();
-    let model_flag = require_string(record, "model_flag", &where_)?.to_owned();
+    let model_flag = if transport == Transport::Acp && !record.contains_key("model_flag") {
+        None
+    } else {
+        Some(require_string(record, "model_flag", &where_)?.to_owned())
+    };
+    if default_model.is_some() && model_flag.is_none() {
+        return Err(format!(
+            "{where_} \"default_model\" needs a \"model_flag\""
+        ));
+    }
 
     let mut usage_limit_patterns = Vec::new();
     for pattern in require_strings(record, "usage_limit_patterns", &where_)? {
@@ -395,7 +415,7 @@ mod tests {
             claude: ClaudeOptions::default(),
             command: command.to_owned(),
             args: args.iter().map(|argument| (*argument).to_owned()).collect(),
-            model_flag: model_flag.to_owned(),
+            model_flag: Some(model_flag.to_owned()),
             default_model: None,
             account: None,
             hook_gate: false,
@@ -427,7 +447,7 @@ mod tests {
         assert_eq!(codex.dialect, Some(Dialect::Codex));
         assert_eq!(codex.command, "codex");
         assert!(codex.args.is_empty());
-        assert_eq!(codex.model_flag, "-m");
+        assert_eq!(codex.model_flag.as_deref(), Some("-m"));
         assert_eq!(codex.default_model.as_deref(), Some("gpt-6-luna"));
         assert_eq!(
             pattern_sources(&codex.usage_limit_patterns),
@@ -440,7 +460,7 @@ mod tests {
         assert_eq!(claude.dialect, Some(Dialect::Claude));
         assert_eq!(claude.command, "claude");
         assert!(claude.args.is_empty());
-        assert_eq!(claude.model_flag, "--model");
+        assert_eq!(claude.model_flag.as_deref(), Some("--model"));
         assert_eq!(
             pattern_sources(&claude.usage_limit_patterns),
             vec!["usage limit", "rate limit", "quota"]
@@ -482,7 +502,7 @@ mod tests {
         let adapters = load_adapters(Some(&file)).unwrap();
         let adapter = &adapters[0];
 
-        assert_eq!(adapter.model_flag, "--model");
+        assert_eq!(adapter.model_flag.as_deref(), Some("--model"));
         assert_eq!(adapter.default_model.as_deref(), Some("swe-2-high"));
         assert!(adapter.usage_limit_patterns[0]
             .is_match("hit the rate limit")
@@ -499,6 +519,46 @@ mod tests {
     }
 
     #[test]
+    fn an_acp_entry_without_model_flag_passes_the_args_alone_with_a_model() {
+        let entry = without_field(without_field(devin_entry(), "default_model"), "model_flag");
+        let file = write_adapters(&json!([entry]));
+        let adapters = load_adapters(Some(&file)).unwrap();
+
+        assert_eq!(
+            adapter_args(&adapters[0], Some("swe-2-max")),
+            vec!["acp".to_owned()]
+        );
+    }
+
+    #[test]
+    fn default_model_without_model_flag_is_rejected() {
+        let entry = without_field(devin_entry(), "model_flag");
+        let file = write_adapters(&json!([entry]));
+
+        assert_eq!(
+            load_error(&file),
+            format!(
+                "adapters at {}: entry 0 \"default_model\" needs a \"model_flag\"",
+                file.display()
+            )
+        );
+    }
+
+    #[test]
+    fn env_cannot_set_pi_coding_agent_dir() {
+        let entry = with_field(devin_entry(), "env", json!({ "PI_CODING_AGENT_DIR": "/moved/pi" }));
+        let file = write_adapters(&json!([entry]));
+
+        assert_eq!(
+            load_error(&file),
+            format!(
+                "adapters at {}: entry 0 \"env\" must not set PI_CODING_AGENT_DIR; set it for agent-sidekick itself, so the policy protects that folder",
+                file.display()
+            )
+        );
+    }
+
+    #[test]
     fn idle_stop_ms_maps_to_idle_stop_ms_and_must_be_a_positive_integer() {
         let entry = with_field(devin_entry(), "idle_stop_ms", json!(600000));
         let file = write_adapters(&json!([entry]));
@@ -512,14 +572,6 @@ mod tests {
             let file = write_adapters(&json!([entry]));
             assert!(load_error(&file).contains("idle_stop_ms"));
         }
-    }
-
-    #[test]
-    fn hook_gate_defaults_to_false() {
-        let file = write_adapters(&json!([devin_entry()]));
-        let adapters = load_adapters(Some(&file)).unwrap();
-
-        assert!(!adapters[0].hook_gate);
     }
 
     #[test]

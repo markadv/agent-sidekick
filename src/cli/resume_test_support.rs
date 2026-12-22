@@ -49,7 +49,7 @@ pub fn fake_adapter(dialect: Dialect, extra_args: &[&str]) -> Adapter {
         claude: ClaudeOptions::default(),
         command: bin("fake-agent").to_string_lossy().into_owned(),
         args,
-        model_flag: model_flag.to_owned(),
+        model_flag: Some(model_flag.to_owned()),
         default_model: None,
         account: None,
         hook_gate: false,

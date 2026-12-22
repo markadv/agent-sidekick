@@ -252,7 +252,7 @@ mod tests {
             claude: ClaudeOptions::default(),
             command: bin("fake-agent").to_string_lossy().into_owned(),
             args: vec!["acp".to_owned(), "--fake-hook-check-in-from-env".to_owned()],
-            model_flag: "--model".to_owned(),
+            model_flag: Some("--model".to_owned()),
             default_model: None,
             account: None,
             hook_gate: true,

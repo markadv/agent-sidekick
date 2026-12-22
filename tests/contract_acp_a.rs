@@ -107,6 +107,25 @@ async fn a_model_reaches_the_harness_through_model_flag() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_model_sent_to_an_adapter_without_model_flag_is_refused() {
+    let mut entry = fake_acp_entry("devin", &[], None);
+    entry.as_object_mut().expect("entry is an object").remove("model_flag");
+    let sidekick = Sidekick::start(json!([entry])).await;
+
+    let refused = sidekick.send("TURN_COUNT", json!({ "session": "work", "model": "m-test" })).await;
+    assert_eq!(refused["status"], "error", "{refused}");
+    assert!(
+        refused["error"].as_str().expect("error text").contains("cannot choose a model"),
+        "{refused}"
+    );
+
+    let result = sidekick.send("TURN_COUNT", json!({ "session": "work" })).await;
+    expect_finished_turn(&result);
+    assert_eq!(result["summary"], "session:fake-1 turn:1");
+    sidekick.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_adapters_default_model_reaches_the_harness_when_no_model_is_sent() {
     let sidekick = Sidekick::start(json!([fake_acp_entry("devin", &[], Some("m-default"))])).await;
 

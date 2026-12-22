@@ -72,7 +72,6 @@
     "args": [
       "acp"
     ],
-    "model_flag": "--model",
     "usage_limit_patterns": [
       "usage limit",
       "rate limit",
@@ -109,7 +108,6 @@
     "transport": "acp",
     "command": "pi-acp",
     "args": [],
-    "model_flag": "--model",
     "hook_gate": true,
     "usage_limit_patterns": [
       "usage limit",

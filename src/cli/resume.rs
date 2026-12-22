@@ -249,7 +249,7 @@ impl AgentClient for CliResumeClient {
             session_id: &session_id,
             resume: lock_state(&self.state).resumable.contains(&session_id),
             cwd: &self.cwd,
-            model_flag: &self.adapter.model_flag,
+            model_flag: self.adapter.model_flag.as_deref().unwrap_or_default(),
             model: self.model.as_deref(),
             hook_command: &self.hook_command,
             claude: &self.adapter.claude,
