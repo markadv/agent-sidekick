@@ -100,5 +100,18 @@
       "quota",
       "insufficient balance"
     ]
+  },
+  {
+    "name": "pi",
+    "transport": "acp",
+    "command": "pi-acp",
+    "args": [],
+    "model_flag": "--model",
+    "hook_gate": true,
+    "usage_limit_patterns": [
+      "usage limit",
+      "rate limit",
+      "quota"
+    ]
   }
 ]
