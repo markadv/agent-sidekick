@@ -34,7 +34,7 @@ pub struct AuditEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProtectedKind {
     GitHooks,
-    ClaudeConfig,
+    AgentConfig,
 }
 
 static GH_PR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
@@ -180,9 +180,9 @@ fn decide_permission_inner(req: &PermissionRequest, ctx: &PolicyContext<'_>) -> 
             BlockSeverity::Hard,
         );
     }
-    let mut claude_config_hit: Option<String> = None;
+    let mut agent_config_hit: Option<String> = None;
     if matches!(req.kind, PermissionKind::Edit | PermissionKind::Execute) {
-        let config_dirs = claude_config_dirs();
+        let config_dirs = agent_config_dirs();
         let mut tokens = req.paths.clone().unwrap_or_default();
         tokens.extend(protected_scan_tokens(req.command.as_deref().unwrap_or("")));
         let hits: Vec<(String, Vec<ProtectedKind>)> = tokens
@@ -204,9 +204,9 @@ fn decide_permission_inner(req: &PermissionRequest, ctx: &PolicyContext<'_>) -> 
         if !sandbox_keeps_config_out(ctx) {
             if let Some(hit) = hits
                 .iter()
-                .find(|hit| hit.1.contains(&ProtectedKind::ClaudeConfig))
+                .find(|hit| hit.1.contains(&ProtectedKind::AgentConfig))
             {
-                claude_config_hit = Some(hit.0.clone());
+                agent_config_hit = Some(hit.0.clone());
             }
         }
     }
@@ -239,9 +239,9 @@ fn decide_permission_inner(req: &PermissionRequest, ctx: &PolicyContext<'_>) -> 
         }
     }
     // Last, so a Hard deny (secrets, hooks, git push, …) is never downgraded to these Soft ones.
-    if let Some(hit) = claude_config_hit {
+    if let Some(hit) = agent_config_hit {
         return deny(
-            format!("names {hit}, a protected path (~/.claude); ask the user to authorise it"),
+            format!("names {hit}, a protected path (agent settings); ask the user to authorise it"),
             BlockSeverity::Soft,
         );
     }
@@ -707,7 +707,7 @@ fn sandbox_keeps_config_out(ctx: &PolicyContext<'_>) -> bool {
         return false;
     };
     let roots = [resolve_path(workspace_root), real_path(workspace_root)];
-    !claude_config_dirs().iter().any(|dir| {
+    !agent_config_dirs().iter().any(|dir| {
         roots
             .iter()
             .any(|root| path_within(dir, root) || path_within(root, dir))
@@ -719,9 +719,9 @@ fn path_within(inner: &str, outer: &str) -> bool {
     !relative.starts_with('/') && relative.split('/').next() != Some("..")
 }
 
-fn claude_config_dirs() -> Vec<String> {
+fn agent_config_dirs() -> Vec<String> {
     let home = home_dir();
-    [".claude", ".claude-personal"]
+    [".claude", ".claude-personal", ".pi/agent", ".config/opencode"]
         .iter()
         .flat_map(|name| {
             let dir = normalize_path(&format!("{home}/{name}"));
@@ -732,7 +732,7 @@ fn claude_config_dirs() -> Vec<String> {
 
 #[cfg(test)]
 pub fn protected_kind(target: &str, cwd: Option<&str>) -> Option<ProtectedKind> {
-    protected_kind_in(target, cwd, &claude_config_dirs())
+    protected_kind_in(target, cwd, &agent_config_dirs())
 }
 
 fn protected_kind_in(
@@ -813,7 +813,7 @@ fn protected_kind_in(
             each == dir || key_is_inside(&each, &dir)
         })
     });
-    in_config_dir.then_some(ProtectedKind::ClaudeConfig)
+    in_config_dir.then_some(ProtectedKind::AgentConfig)
 }
 
 pub fn severity_of(subject: &str) -> BlockSeverity {
@@ -825,7 +825,7 @@ pub fn severity_of(subject: &str) -> BlockSeverity {
                 .any(|pattern| matches_fail_closed(pattern, spelling))
         })
         || {
-            let config_dirs = claude_config_dirs();
+            let config_dirs = agent_config_dirs();
             protected_scan_tokens(subject).iter().any(|token| {
                 protected_kind_in(token, None, &config_dirs) == Some(ProtectedKind::GitHooks)
             })
