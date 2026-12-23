@@ -6,7 +6,12 @@ set -eu
 repo=https://github.com/markadv/agent-sidekick
 bindir="$HOME/.local/bin"
 
-tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$repo/releases/latest" | sed 's|.*/||')
+latest=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$repo/releases/latest") || latest=
+tag=${latest##*/}
+case "$tag" in
+  v[0-9]*) ;;
+  *) echo "Could not find the latest release. Check your connection, or open $repo/releases" >&2; exit 1 ;;
+esac
 arch=$(uname -m | sed 's/arm64/aarch64/')
 case "$(uname -s)" in
   Darwin) os=apple-darwin ;;
