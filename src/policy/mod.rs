@@ -1786,7 +1786,8 @@ mod tests {
     fn windows_backslash_escaped_drive_relative_rm_is_denied() {
         let decision = sandboxed_exec("rm -rf C\\:../../x", false);
         assert_eq!(decision.outcome, PermissionOutcome::Deny);
-        assert!(decision.reason.contains("C\\:../../x"), "{}", decision.reason);
+        // The target as the shell reads it, without the escape.
+        assert!(decision.reason.contains("rm targets C:../../x"), "{}", decision.reason);
     }
 
     struct TempDir(PathBuf);
@@ -2617,7 +2618,11 @@ git -C /other/worktree diff --stat -- tests/resume.rs"#
             decide_permission(&request, context)
         };
         let context = workspace_ctx("/repo");
-        assert_eq!(decide(&["/repo/src"], "rm ../x", &context).outcome, PermissionOutcome::Approve);
+        assert_eq!(decide(&["/repo/src"], "rm x", &context).outcome, PermissionOutcome::Approve);
+        // Windows keeps the full scan, which reads `..` from the workspace root: the rm parser
+        // drops the backslashes of `..\..\x`.
+        let parent = if cfg!(windows) { PermissionOutcome::Deny } else { PermissionOutcome::Approve };
+        assert_eq!(decide(&["/repo/src"], "rm ../x", &context).outcome, parent);
         assert_eq!(decide(&["/other"], "rm x", &context).severity, Some(BlockSeverity::Hard));
         assert_eq!(decide(&["/repo", "/other"], "rm x", &context).severity, Some(BlockSeverity::Hard));
         assert_eq!(decide(&["src"], "rm x", &context).severity, Some(BlockSeverity::Soft));
