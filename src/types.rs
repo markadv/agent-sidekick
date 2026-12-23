@@ -116,6 +116,8 @@ pub struct TurnResult {
     pub warning: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drained: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

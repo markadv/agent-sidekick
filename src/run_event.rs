@@ -425,6 +425,7 @@ mod tests {
 
     fn turn_result() -> TurnResult {
         TurnResult {
+            model: None,
             status: TurnStatus::Done,
             stop_reason: Some("end_turn".to_string()),
             summary: None,

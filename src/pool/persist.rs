@@ -377,6 +377,7 @@ mod tests {
         let (pool, directory) = fixture();
         let mut lane = lane("s1");
         let result = TurnResult {
+            model: None,
             status: TurnStatus::Done,
             stop_reason: Some("end_turn".to_owned()),
             summary: None,
