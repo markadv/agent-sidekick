@@ -1,10 +1,11 @@
 use crate::events::{append_event, build_event, events_path, EventFields, SidekickEvent};
 use crate::types::{TurnResult, TurnStatus, TurnWork};
-use crate::util::{is_record, num};
+use crate::util::{is_record, iso_timestamp, num};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -29,6 +30,8 @@ pub struct RunRecord {
     pub work: TurnWork,
     pub usage_limited: bool,
     pub subagents: u32,
+    /// Wall clock: `latency_ms` leaves out the time the machine slept, so the start cannot be derived from it.
+    pub started_at: SystemTime,
     pub latency_ms: u64,
     pub request_sum: Option<RequestSum>,
 }
@@ -201,6 +204,10 @@ pub fn run_event(record: &RunRecord) -> SidekickEvent {
     let mut detail = Map::new();
     detail.insert("lane".to_string(), Value::String(record.lane.clone()));
     detail.insert("route".to_string(), nullable_string(record.route.as_deref()));
+    detail.insert(
+        "started_at".to_string(),
+        Value::String(iso_timestamp(record.started_at)),
+    );
     detail.insert(
         "brief_sha".to_string(),
         nullable_string(record.brief_sha.as_deref()),
@@ -422,6 +429,7 @@ mod tests {
     use crate::types::{TurnResult, TurnStatus, TurnWork};
     use serde_json::{json, Value};
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, UNIX_EPOCH};
 
     fn turn_result() -> TurnResult {
         TurnResult {
@@ -464,6 +472,7 @@ mod tests {
             },
             usage_limited: false,
             subagents: 0,
+            started_at: UNIX_EPOCH + Duration::from_secs(1_767_258_000),
             latency_ms: 1234,
             request_sum: None,
         }
@@ -614,6 +623,7 @@ mod tests {
             json!({
                 "lane": "work",
                 "route": null,
+                "started_at": "2026-01-01T09:00:00.000Z",
                 "brief_sha": null,
                 "session_id": "sess-1",
                 "model_source": null,
@@ -669,6 +679,24 @@ mod tests {
         let detail = event.get("detail").and_then(Value::as_object).unwrap();
         assert_eq!(detail.get("subagents").and_then(Value::as_u64), Some(0));
         assert_eq!(detail.get("tokens_complete"), Some(&Value::Bool(false)));
+    }
+
+    #[test]
+    fn a_run_logs_its_wall_clock_start_even_when_the_machine_slept_or_the_turn_drained() {
+        for drained in [None, Some(true)] {
+            let mut run = record();
+            // Hours before the event is logged, far more than its latency.
+            run.started_at = UNIX_EPOCH + Duration::from_secs(1_767_258_000);
+            run.latency_ms = 1200;
+            run.result.drained = drained;
+            let event = run_event(&run);
+            assert_eq!(
+                event["detail"]["started_at"],
+                json!("2026-01-01T09:00:00.000Z"),
+                "drained: {drained:?}"
+            );
+            assert_eq!(event["latency_s"], json!(1.2));
+        }
     }
 
     #[test]

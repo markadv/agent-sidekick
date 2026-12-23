@@ -77,6 +77,9 @@ impl Lane {
             .as_ref()
             .and_then(|record| record.kind.clone());
         let previous_status = previous.as_ref().map(|record| record.status.clone());
+        let denials_before = previous
+            .as_ref()
+            .map_or(self.blocked.len(), |record| record.denials_before);
         let record = ToolCallRecord {
             kind: update
                 .get("kind")
@@ -89,6 +92,13 @@ impl Lane {
                 .map(str::to_owned)
                 .or(previous_status)
                 .unwrap_or_else(|| "pending".to_string()),
+            command: update
+                .get("rawInput")
+                .and_then(|input| input.get("command"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| previous.and_then(|record| record.command)),
+            denials_before,
         };
         match index {
             Some(index) => self.tool_status[index].1 = record,
@@ -386,6 +396,8 @@ mod tests {
             ToolCallRecord {
                 kind: kind.map(str::to_owned),
                 status: status.to_string(),
+                command: None,
+                denials_before: 0,
             },
         )
     }

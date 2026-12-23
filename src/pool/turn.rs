@@ -1,5 +1,6 @@
 //! Spawning a lane's client and running one turn. Port of ts/src/sidekick.ts 531-776.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -465,7 +466,7 @@ impl Pool {
 
     fn result_for_caller(&self, lane: &Lane, result: TurnResult) -> TurnResult {
         let mut without_text = result;
-        let full_text = without_text.text.take().unwrap_or_default();
+        let mut full_text = without_text.text.take().unwrap_or_default();
         if without_text.status != TurnStatus::Done {
             return without_text;
         }
@@ -508,6 +509,48 @@ impl Pool {
         let mut summary = summary_source[..end].to_owned();
         if ends_with_half_surrogate {
             summary.push('\u{fffd}');
+        }
+
+        // A retry is a completed call first seen after the denial, with at least three quarters of its
+        // distinct words in the denied entry. A retry written in other words is not recognised.
+        // Some agents report their denials only when the turn ends; there the denied call itself,
+        // failed and with the entry's exact command, shows what came after it.
+        let blocked = without_text.blocked.as_deref().unwrap_or_default();
+        for (index, entry) in blocked.iter().enumerate() {
+            if index == 0 {
+                if !full_text.is_empty() {
+                    full_text.push_str("\n\n");
+                }
+                full_text.push_str("## Denied in this turn\n");
+            }
+            full_text.push_str(&format!("\n{entry}\n"));
+            let denied_words: HashSet<&str> = entry.split_whitespace().collect();
+            let same_before = blocked[..index].iter().filter(|other| *other == entry).count();
+            let denied_at = lane
+                .tool_status
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, call))| {
+                    call.status == "failed"
+                        && call.command.as_ref().is_some_and(|command| entry.ends_with(&format!(": {command}")))
+                })
+                .nth(same_before)
+                .map(|(at, _)| at);
+            for (at, (_, call)) in lane.tool_status.iter().enumerate() {
+                let Some(command) = call.command.as_deref() else {
+                    continue;
+                };
+                let words: HashSet<&str> = command.split_whitespace().collect();
+                if (call.denials_before > index || denied_at.is_some_and(|denied_at| at > denied_at))
+                    && call.status == "completed"
+                    && !words.is_empty()
+                    && words.intersection(&denied_words).count() * 4 >= words.len() * 3
+                {
+                    full_text.push_str(&format!(
+                        "\nRetried after this denial, completed:\n{command}\n"
+                    ));
+                }
+            }
         }
 
         let Some(reports_dir) = self.deps().reports_dir.as_deref() else {
@@ -601,12 +644,13 @@ impl Pool {
         let Some(record_run) = self.deps().record_run.clone() else {
             return;
         };
-        let (role, sha, usage, latency_ms, request_sum, subagents) = {
+        let (role, sha, usage, started_at, latency_ms, request_sum, subagents) = {
             let turn_state = lock(&turn.state);
             (
                 turn_state.role.clone(),
                 turn_state.brief_sha.clone(),
                 turn_state.prompt_usage.clone(),
+                turn_state.started_wall,
                 turn_state.started_at.elapsed().as_millis() as u64,
                 turn_state.request_sum,
                 turn_state.subagent_ids.len() as u32,
@@ -626,6 +670,7 @@ impl Pool {
             work: turn_work(&lane.tool_status),
             usage_limited,
             subagents,
+            started_at,
             latency_ms,
             request_sum: Some(request_sum),
         });

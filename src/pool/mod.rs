@@ -182,6 +182,8 @@ pub(crate) struct TurnState {
     /// Started inside a cancel drain: every update it would have measured was dropped.
     pub drained: bool,
     pub started_at: Instant,
+    /// `started_at` by the wall clock, which also counts the time the machine slept.
+    pub started_wall: SystemTime,
     pub role: Option<String>,
     pub brief_sha: String,
     pub request_sum: RequestSum,
@@ -206,6 +208,7 @@ impl PendingTurn {
                 context_lost,
                 drained,
                 started_at: Instant::now(),
+                started_wall: SystemTime::now(),
                 role,
                 brief_sha,
                 request_sum: RequestSum { input: 0.0, output: 0.0, requests: 0 },

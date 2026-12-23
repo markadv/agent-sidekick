@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use fancy_regex::RegexBuilder;
 use serde_json::{json, Map, Value};
@@ -697,4 +697,32 @@ async fn the_agent_run_event_carries_detail_brief_sha_for_explicit_and_plain_sen
         let expected_sha = brief_sha(prompt);
         assert_eq!(sha, Some(expected_sha.as_str()));
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_run_starts_before_its_prompt_reaches_the_agent() {
+    let mut h = harness();
+    let runs = recorded_runs(&mut h.deps);
+    let clients = Arc::clone(&h.clients);
+    let pool = Pool::new(h.deps);
+    pool.send("/repo", "warm", SendOptions::default()).await;
+    let prompted_at = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&prompted_at);
+    let hook: PromptHook = Arc::new(move |_, _| {
+        *lock(&seen) = Some(SystemTime::now());
+        let future: BoxFuture<Result<PromptOutcome, PromptError>> =
+            Box::pin(async { Ok(end_turn()) });
+        future
+    });
+    lock(&clients)[0].set_prompt_impl(Some(hook));
+
+    let sent_at = SystemTime::now();
+    pool.send("/repo", "work", SendOptions::default()).await;
+
+    let started_at = lock(&runs)[1].started_at;
+    let prompted_at = lock(&prompted_at).expect("the prompt reached the agent");
+    assert!(
+        sent_at <= started_at && started_at <= prompted_at,
+        "{sent_at:?} <= {started_at:?} <= {prompted_at:?}"
+    );
 }

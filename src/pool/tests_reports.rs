@@ -3,12 +3,12 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use serde_json::json;
+use serde_json::{json, Value};
 
 use super::harness::{harness, FakeClient, PromptHook, PromptOutcome};
 use super::{lock, Pool, SendOptions};
 use crate::agent_client::{BoxFuture, PromptError};
-use crate::types::LaneState;
+use crate::types::{LaneState, TurnResult};
 
 fn first_client(clients: &Arc<Mutex<Vec<Arc<FakeClient>>>>) -> Arc<FakeClient> {
     lock(clients)
@@ -380,4 +380,195 @@ async fn an_oversized_update_is_replaced_by_a_size_marker_in_the_tail() {
             .and_then(|kind| kind.as_str()),
         Some("tool_call")
     );
+}
+
+const DENIED: &str = "SOFT BLOCK — execute denied by bridge policy (rm outside the repo): cd build\nmake all\nrm -rf /srv/cache";
+
+/// A pool that writes reports to `reports_dir`, whose next turn runs `turn` and then ends.
+async fn pool_with_turn(
+    reports_dir: &Path,
+    turn: impl Fn(&FakeClient) + Send + Sync + 'static,
+) -> Pool {
+    let mut h = harness();
+    h.deps.reports_dir = Some(reports_dir.to_string_lossy().into_owned());
+    let clients = Arc::clone(&h.clients);
+    let pool = Pool::new(h.deps);
+    pool.send("/repo", "warm", SendOptions::default()).await;
+    let client = first_client(&clients);
+    let emitter = Arc::clone(&client);
+    let hook: PromptHook = Arc::new(move |_, _| {
+        turn(&emitter);
+        let future: BoxFuture<Result<PromptOutcome, PromptError>> = Box::pin(async {
+            Ok(PromptOutcome { stop_reason: "end_turn".to_owned(), ..PromptOutcome::default() })
+        });
+        future
+    });
+    client.set_prompt_impl(Some(hook));
+    pool
+}
+
+/// The result of one turn and the report it wrote.
+async fn turn_report(
+    turn: impl Fn(&FakeClient) + Send + Sync + 'static,
+) -> (TurnResult, String) {
+    let reports = tempfile::tempdir().expect("temporary reports directory");
+    let pool = pool_with_turn(reports.path(), turn).await;
+    let result = pool.send("/repo", "work", SendOptions::default()).await;
+    let report = result.report.as_deref().expect("done result names its report");
+    let written = fs::read_to_string(report).expect("report file is readable");
+    (result, written)
+}
+
+fn start_call(id: &str, command: &str) -> Value {
+    json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": id,
+        "kind": "execute",
+        "status": "in_progress",
+        "rawInput": { "command": command }
+    })
+}
+
+fn end_call(id: &str, status: &str) -> Value {
+    json!({ "sessionUpdate": "tool_call_update", "toolCallId": id, "status": status })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_names_a_denied_script_and_its_completed_retry_without_the_denied_line() {
+    let (result, report) = turn_report(|client| {
+        client.emit_update(start_call("denied", "cd build\nmake all\nrm -rf /srv/cache"));
+        client.emit_blocked(DENIED);
+        client.emit_update(end_call("denied", "failed"));
+        client.emit_update(start_call("retry", "cd build\nmake all"));
+        client.emit_update(end_call("retry", "completed"));
+        client.emit_chunk("built it");
+    })
+    .await;
+
+    assert_eq!(
+        report,
+        format!("built it\n\n## Denied in this turn\n\n{DENIED}\n\nRetried after this denial, completed:\ncd build\nmake all\n")
+    );
+    assert_eq!(result.summary.as_deref(), Some("built it"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_names_no_retry_for_an_unrelated_a_failed_or_an_earlier_command() {
+    // "make all tests" has two of its three words in the denied entry.
+    for (command, status, before_denial) in [
+        ("make all tests", "completed", false),
+        ("cd build\nmake all", "failed", false),
+        ("cd build\nmake all", "completed", true),
+    ] {
+        let (_, report) = turn_report(move |client| {
+            if before_denial {
+                client.emit_update(start_call("other", command));
+            }
+            client.emit_blocked(DENIED);
+            if !before_denial {
+                client.emit_update(start_call("other", command));
+            }
+            client.emit_update(end_call("other", status));
+            client.emit_chunk("stopped");
+        })
+        .await;
+
+        assert_eq!(
+            report,
+            format!("stopped\n\n## Denied in this turn\n\n{DENIED}\n"),
+            "{command:?} {status} before_denial: {before_denial}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_puts_a_retry_under_the_denials_before_it_only() {
+    let first = "HARD BLOCK — execute denied by bridge policy: git push origin main";
+    let second = "HARD BLOCK — execute denied by bridge policy: git push origin next";
+    let (_, report) = turn_report(move |client| {
+        client.emit_blocked(first);
+        // Three of its four words are in the denied entry.
+        client.emit_update(start_call("retry", "git push origin fork"));
+        client.emit_update(end_call("retry", "completed"));
+        client.emit_blocked(second);
+        client.emit_chunk("pushed");
+    })
+    .await;
+
+    assert_eq!(
+        report,
+        format!("pushed\n\n## Denied in this turn\n\n{first}\n\nRetried after this denial, completed:\ngit push origin fork\n\n{second}\n")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_without_denials_reports_only_its_text_after_a_turn_that_had_one() {
+    let reports = tempfile::tempdir().expect("temporary reports directory");
+    let denied = Arc::new(Mutex::new(false));
+    let pool = pool_with_turn(reports.path(), move |client| {
+        if !std::mem::replace(&mut *lock(&denied), true) {
+            client.emit_blocked(DENIED);
+        }
+        client.emit_update(start_call("build", "cd build\nmake all"));
+        client.emit_update(end_call("build", "completed"));
+        client.emit_chunk("built it");
+    })
+    .await;
+    let first = pool.send("/repo", "work", SendOptions::default()).await;
+    assert_eq!(first.blocked, Some(vec![DENIED.to_owned()]));
+    clear_directory(reports.path());
+
+    let second = pool.send("/repo", "work", SendOptions::default()).await;
+
+    let report = second.report.expect("done result names its report");
+    assert_eq!(fs::read_to_string(report).expect("report file is readable"), "built it");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_denial_with_no_agent_text_still_writes_a_report() {
+    let (result, report) = turn_report(|client| client.emit_blocked(DENIED)).await;
+
+    assert_eq!(report, format!("## Denied in this turn\n\n{DENIED}\n"));
+    assert_eq!(result.summary.as_deref(), Some(""));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_inline_text_names_the_denial_when_the_report_cannot_be_written() {
+    let folder = tempfile::tempdir().expect("temporary directory");
+    let file = folder.path().join("file");
+    fs::write(&file, "").expect("a file stands where the reports folder should be");
+    let pool = pool_with_turn(&file, |client| {
+        client.emit_blocked(DENIED);
+        client.emit_chunk("stopped");
+    })
+    .await;
+
+    let result = pool.send("/repo", "work", SendOptions::default()).await;
+
+    assert_eq!(result.report, None);
+    assert_eq!(
+        result.text,
+        Some(format!("stopped\n\n## Denied in this turn\n\n{DENIED}\n"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_names_a_retry_when_the_denials_arrive_only_at_the_end_of_the_turn() {
+    let (_, report) = turn_report(|client| {
+        client.emit_update(start_call("before", "make all"));
+        client.emit_update(end_call("before", "completed"));
+        for (denied, retry) in [("denied-1", "retry-1"), ("denied-2", "retry-2")] {
+            client.emit_update(start_call(denied, "cd build\nmake all\nrm -rf /srv/cache"));
+            client.emit_update(end_call(denied, "failed"));
+            client.emit_update(start_call(retry, if retry == "retry-1" { "cd build" } else { "cd build\nmake all" }));
+            client.emit_update(end_call(retry, "completed"));
+        }
+        client.emit_blocked(DENIED);
+        client.emit_blocked(DENIED);
+    })
+    .await;
+
+    let first = "\nRetried after this denial, completed:\ncd build\n";
+    let second = "\nRetried after this denial, completed:\ncd build\nmake all\n";
+    assert_eq!(report, format!("## Denied in this turn\n\n{DENIED}\n{first}{second}\n{DENIED}\n{second}"));
 }

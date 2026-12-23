@@ -130,6 +130,11 @@ pub struct ToolCallRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     pub status: String,
+    #[serde(skip)]
+    pub command: Option<String>,
+    /// How many denials the turn had when this call was first seen.
+    #[serde(skip)]
+    pub denials_before: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
