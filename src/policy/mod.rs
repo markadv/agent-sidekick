@@ -2463,6 +2463,8 @@ git -C /other/worktree diff --stat -- tests/resume.rs"#
             "cat > /tmp/s.sh <<'EOF'\nrm -rf /other/x\nEOF\nsh /tmp/s.sh; rm /tmp/s.sh",
             "cat > /tmp/s.sh <<'EOF'\nr''m -rf /other/x\nEOF\nsh /tmp/s.sh; rm /tmp/s.sh",
             "cat > /tmp/s.sh <<'EOF'\nx=r; ${x}m -rf /other/x\nEOF\n. /tmp/s.sh; rm /tmp/s.sh",
+            "cat > /tmp/s.sh <<'EOF'\nx=r; ${x}m -rf /other/x\nEOF\nchmod +x /tmp/s.sh; /tmp/s.sh; rm /tmp/s.sh",
+            "echo 'cd /etc' > /tmp/s; . /tmp/s; rm -rf foo",
             "cat <<'EOF' | sh\n${x}m -rf /other/x\nEOF\nrm /tmp/s.sh",
             "docker exec -i box sh <<'EOF'\n${x}m -rf /other/x\nEOF\nrm /tmp/s.sh",
             "cat <<'EOF' | ssh host\n${x}m -rf /other/x\nEOF\nrm /tmp/s.sh",
@@ -2480,8 +2482,26 @@ git -C /other/worktree diff --stat -- tests/resume.rs"#
             ("cd ..; bash <<'EOF'\nrm -rf x\nEOF", BlockSeverity::Hard),
             ("bash <<EOF\nrm -rf $target\nEOF", BlockSeverity::Soft),
             ("bash <<'EOF'\nrm -rf 'x\nEOF", BlockSeverity::Soft),
+            ("bash -euo pipefail <<'EOF'\nrm -rf .git\nEOF", BlockSeverity::Hard),
+            ("bash -euo pipefail <<'EOF'\ncd\nrm -rf x\nEOF", BlockSeverity::Hard),
+            ("bash --norc -l <<'EOF'\nrm -rf .\nEOF", BlockSeverity::Hard),
+            ("bash -s one <<'EOF'\nrm -rf .git\nEOF", BlockSeverity::Soft),
+            ("bash /dev/stdin <<'EOF'\nrm -rf .git\nEOF", BlockSeverity::Hard),
+            (". /dev/stdin <<'EOF'\nrm -rf .git\nEOF", BlockSeverity::Hard),
+            ("su - <<'EOF'\nrm -rf x\nEOF", BlockSeverity::Soft),
+            ("sudo -n bash <<'EOF'\nrm -rf .git\nEOF", BlockSeverity::Soft),
+            ("cat <<'EOF' | bash\nrm -rf .git\nEOF", BlockSeverity::Soft),
+            ("cat <<'EOF' |\nrm -rf .git\nEOF\nsudo -n bash", BlockSeverity::Soft),
         ] {
             assert_denied(command, severity);
+        }
+        for command in [
+            "bash -euo pipefail <<'EOF'\nrm -rf build\nEOF",
+            "cat > notes.md <<'EOF'\nrun rm -rf build\nEOF\nbash -c 'ls'",
+            ". .venv/bin/activate; rm -rf build",
+        ] {
+            let decision = workspace_decision(command, "/repo");
+            assert_eq!(decision.outcome, PermissionOutcome::Approve, "{command}: {}", decision.reason);
         }
     }
 

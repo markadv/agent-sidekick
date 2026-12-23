@@ -13,7 +13,8 @@ use std::sync::LazyLock;
 /// Delete calls of Python, Node, Ruby and Perl, and a link made or copied in the same command:
 /// the link does not exist yet when its rm is judged.
 /// Known limit: this matches text, so a delete behind an alias, `getattr` or a built string is
-/// not recognised.
+/// not recognised. A script file, a `sh -c` string and the input of `ssh` get the full scan only,
+/// which does not see a relative path.
 static NEEDS_FULL_SCAN: LazyLock<Regex> = LazyLock::new(|| {
     compile(concat!(
         r"(?<![a-z0-9_])(?:os\s*\.\s*remove|(?:unlink|rmdir)(?:sync)?(?![a-z0-9_])|rmsync|rmtree|removedirs|rimraf",
@@ -59,6 +60,8 @@ pub(super) fn judge(command: &str, folders: &[String], workspace_root: Option<&s
         verdict: Verdict::default(),
         runs_script: false,
         has_data_body: false,
+        data_names_rm: false,
+        body_files: Vec::new(),
     };
     if let Err(reason) = judge.script(command, folders.to_vec()) {
         judge.verdict.unresolved = Some(reason);
@@ -86,6 +89,9 @@ struct Judge {
     verdict: Verdict,
     runs_script: bool,
     has_data_body: bool,
+    data_names_rm: bool,
+    /// Names of the files a heredoc body may have been written to.
+    body_files: Vec<String>,
 }
 
 impl Judge {
@@ -120,6 +126,8 @@ impl Judge {
         }
 
         let mut shell_reads_body = false;
+        let mut may_read_input = false;
+        self.runs_script |= self.body_files.contains(&name);
         match name.as_str() {
             "rm" => self.targets(arguments, folders),
             "cd" | "chdir" => {
@@ -130,24 +138,33 @@ impl Judge {
             }
             "pushd" | "popd" => return Err("a folder stack"),
             "eval" | "trap" | "alias" => return Err("a command inside a string"),
-            "." | "source" => self.runs_script = true,
+            "." | "source" => {
+                // The file may hold a cd.
+                self.verdict.full_scan = true;
+                self.runs_script = true;
+                may_read_input = true;
+            }
             shell if SHELLS.contains(&shell) => {
-                let plain_flags = |word: &Word| {
-                    word.text.strip_prefix('-').is_some_and(|flags| flags.chars().all(|flag| "seux".contains(flag)))
-                };
-                if !command.bodies.is_empty() && arguments.iter().all(plain_flags) {
+                let names_file = |word: &Word| !word.expands && !word.text.starts_with(['-', '+']) && !word.text.starts_with("/dev/");
+                if !command.bodies.is_empty() && reads_input(shell, arguments) {
                     shell_reads_body = true;
-                } else if arguments.first().is_some_and(|word| !word.text.starts_with('-') && !word.expands) {
+                } else if shell != "su" && arguments.first().is_some_and(names_file) {
                     self.runs_script = true;
                 } else {
                     self.verdict.full_scan = true;
+                    may_read_input = shell != "ssh";
                 }
             }
             other => {
                 let runs_arguments = WRAPPERS.contains(&other) || RUNNERS.contains(&other);
-                self.verdict.full_scan |= (runs_arguments && arguments.iter().any(|word| word.expands))
-                    || arguments.iter().any(|word| SHELLS.contains(&program_name(&word.text).as_str()));
+                let mut shells = arguments.iter().map(|word| program_name(&word.text)).filter(|word| SHELLS.contains(&word.as_str()));
+                may_read_input = shells.clone().any(|shell| shell != "ssh");
+                self.verdict.full_scan |=
+                    (runs_arguments && arguments.iter().any(|word| word.expands)) || shells.next().is_some();
             }
+        }
+        if may_read_input && command.follows_pipe && self.data_names_rm {
+            return Err("a heredoc that a pipe may feed to a shell");
         }
 
         for body in &command.bodies {
@@ -156,8 +173,12 @@ impl Judge {
             }
             if shell_reads_body {
                 self.script(&body.text, folders.clone())?;
+            } else if may_read_input && names_rm(&body.text) {
+                return Err("a heredoc fed to a shell with options the policy does not read");
             } else {
                 self.has_data_body = true;
+                self.data_names_rm |= names_rm(&body.text);
+                self.body_files.extend(arguments.iter().chain(&command.redirected).map(|word| program_name(&word.text)));
                 self.scan(&body.text);
             }
         }
@@ -216,6 +237,27 @@ impl Judge {
                 && !allowed.iter().any(|root| format!("{}/", root.to_lowercase()).starts_with(&folded))
         })
     }
+}
+
+/// Whether the options leave a shell reading its commands from its input, in the same folder.
+fn reads_input(shell: &str, arguments: &[Word]) -> bool {
+    let mut words = arguments.iter();
+    while let Some(word) = words.next() {
+        if matches!(word.text.as_str(), "--norc" | "--noprofile" | "--login" | "--posix") {
+            continue;
+        }
+        let Some(flags) = word.text.strip_prefix(['-', '+']) else {
+            return false;
+        };
+        if shell == "su" || flags.is_empty() || !flags.chars().all(|flag| "eEfilosuvx".contains(flag)) {
+            return false;
+        }
+        // The option's name is the next word.
+        if flags.contains('o') && words.next().is_some_and(|name| name.expands || name.text.starts_with(['-', '+'])) {
+            return false;
+        }
+    }
+    true
 }
 
 /// The index of the word that names the program, past keywords, assignments and wrappers.
@@ -331,6 +373,8 @@ struct Command {
     /// Redirect targets and here-strings.
     redirected: Vec<Word>,
     bodies: Vec<Body>,
+    /// A pipe stands somewhere before it in the script.
+    follows_pipe: bool,
 }
 
 struct PendingBody {
@@ -345,6 +389,7 @@ fn parse(text: &str) -> Result<Vec<Command>, Unsure> {
     let mut commands = vec![Command::default()];
     let mut pending: Vec<PendingBody> = Vec::new();
     let mut depth = 0;
+    let mut has_pipe = false;
     let mut at = 0;
     while let Some(character) = text[at..].chars().next() {
         let rest = &text[at..];
@@ -386,6 +431,7 @@ fn parse(text: &str) -> Result<Vec<Command>, Unsure> {
                     return Err("a case statement");
                 }
                 at += width;
+                has_pipe |= character == '|' && !rest.starts_with("||");
                 commands.push(Command::default());
             }
             '(' => {
@@ -420,6 +466,7 @@ fn parse(text: &str) -> Result<Vec<Command>, Unsure> {
                     && word.text.chars().all(|digit| digit.is_ascii_digit())
                     && text[at..].starts_with(['<', '>']);
                 if !is_descriptor {
+                    commands[last].follows_pipe = has_pipe;
                     commands[last].words.push(word);
                 }
             }
