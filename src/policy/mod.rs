@@ -1790,6 +1790,25 @@ mod tests {
         assert!(decision.reason.contains("rm targets C:../../x"), "{}", decision.reason);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_powershell_rm_of_git_the_root_or_a_glob_is_denied() {
+        for command in [
+            r"rm -r .\.git",
+            r"rm -r src\..\.git",
+            r"rm .\*",
+            r"rm \*",
+            r"rm .\[ab]",
+            r"rm -r .\ -Force",
+            "rm -r .\\\nls",
+            r"rm -r .\;ls",
+        ] {
+            assert_eq!(workspace_decision(command, "/repo").outcome, PermissionOutcome::Deny, "{command}");
+        }
+        let inside = workspace_decision(r"rm -r .\build\out", "/repo");
+        assert_eq!(inside.outcome, PermissionOutcome::Approve, "{}", inside.reason);
+    }
+
     struct TempDir(PathBuf);
 
     impl TempDir {

@@ -513,6 +513,11 @@ fn read_word(text: &str, start: usize) -> Result<(Word, usize), Unsure> {
             }
             '\\' => {
                 let escaped = next.ok_or("a backslash with nothing after it")?;
+                // PowerShell and cmd read `.\.git` and `.\*` as paths; here the backslash would be
+                // dropped. `C\:` is a drive.
+                if cfg!(windows) && !in_double_quotes && !escaped.is_ascii_alphanumeric() && escaped != ':' {
+                    return Err("a backslash that may separate folders");
+                }
                 let keeps_backslash = if in_double_quotes {
                     !matches!(escaped, '$' | '`' | '"' | '\\' | '\n')
                 } else {
