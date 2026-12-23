@@ -1025,14 +1025,23 @@ fn command_secret_spellings(command: &str) -> Vec<String> {
     let scrubbed = without_exclusion_globs(&without_data_heredocs(command));
     let mut texts = vec![scrubbed];
     if texts[0].contains(['^', '`']) {
-        texts.push(texts[0].replace(['^', '`'], ""));
+        // The `^` of `[^e]` stays: without it a negated class would read as the letter `e`.
+        let parts: Vec<String> = texts[0].replace('`', "").split("[^").map(|part| part.replace('^', "")).collect();
+        texts.push(parts.join("[^"));
     }
     let mut spellings = Vec::new();
     for text in texts {
         let unquoted = shell_joined_word(&text);
         let windows_unquoted = shell_joined_word_with(&text, true);
         let globs_filled = unquoted
-            .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>' | '='))
+            .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>'))
+            // Each part of `--file=.en?`, the whole word for a `=` inside a class (`.en[=v]`),
+            // and the assigned value for both at once (`f=.en[=v]; cat $f`).
+            .flat_map(|word| {
+                word.split('=')
+                    .chain(word.contains('=').then_some(word))
+                    .chain(word.split_once('=').map(|(_, value)| value))
+            })
             .filter(|word| word.contains(['*', '?', '[']))
             .map(|word| {
                 word.split('/')
@@ -1048,55 +1057,85 @@ fn command_secret_spellings(command: &str) -> Vec<String> {
 }
 
 /// The secret name a glob segment can match, if it has at least two literal characters:
-/// `*` or `.*` alone would read every command that lists a folder as a secret read.
+/// `*` or `.*` alone would read every command that lists a folder as a secret read. A class
+/// that accepts a single letter (`[e]`, `[eE]`) is a literal; a wider one counts like `?`.
+/// Known limit: a name spelled only with wide classes (`.[a-z][a-z][a-z]`) is not caught.
 fn secret_name_for_glob(segment: &str) -> Option<&'static str> {
     if !segment.contains(['*', '?', '[']) {
         return None;
     }
     let characters: Vec<char> = segment.chars().collect();
-    let mut pattern = String::from("(?i)^");
-    let mut literals = 0;
-    let mut index = 0;
-    while index < characters.len() {
-        match characters[index] {
-            '[' => {
-                let mark = characters.get(index + 1);
-                let start = index + 1 + usize::from(matches!(mark, Some('!' | '^')));
-                // A `]` in first place is a member, not the end of the class.
-                let end = (start + 1..characters.len()).find(|&at| characters[at] == ']')?;
-                if mark == Some(&'^') {
-                    // Negation in bash, a plain member in dash: `.en[^a]` and `.en[^v]` can both be `.env`.
-                    pattern.push('.');
-                } else {
-                    pattern.push_str(&class_pattern(&characters[start..end], mark == Some(&'!')));
+    // bash reads `[=e=]` inside a class as one element, dash as plain members, so
+    // `.en[[=v=]]` and `.[[=e=]nv` can both be `.env`: try the segment both ways.
+    'reading: for has_elements in [true, false] {
+        let mut pattern = String::from("(?i)^");
+        let mut literals = 0;
+        let mut index = 0;
+        while index < characters.len() {
+            match characters[index] {
+                '[' => {
+                    let mark = characters.get(index + 1);
+                    let start = index + 1 + usize::from(matches!(mark, Some('!' | '^')));
+                    // `^` is negation in bash, a plain member in dash: `.en[^a]` and `.en[^v]` can both be `.env`.
+                    let mut any_character = mark == Some(&'^');
+                    let mut end = start;
+                    // A `]` in first place is a member, not the end of the class.
+                    while end == start || characters.get(end).is_some_and(|c| *c != ']') {
+                        let element_length = match characters.get(end..) {
+                            Some(['[', kind @ (':' | '=' | '.'), rest @ ..]) if has_elements => rest
+                                .iter()
+                                .skip(1)
+                                .position(|c| *c == ']')
+                                .filter(|&at| at > 0 && rest[at] == *kind)
+                                .map(|at| at + 4),
+                            _ => None,
+                        };
+                        any_character |= element_length.is_some();
+                        end += element_length.unwrap_or(1);
+                    }
+                    if end >= characters.len() {
+                        continue 'reading;
+                    }
+                    if any_character {
+                        pattern.push('.');
+                    } else {
+                        let (class, is_literal) = class_pattern(&characters[start..end], mark == Some(&'!'));
+                        pattern.push_str(&class);
+                        literals += usize::from(is_literal);
+                    }
+                    index = end;
                 }
-                index = end;
+                '*' => pattern.push_str(".*"),
+                '?' => pattern.push('.'),
+                c => {
+                    literals += 1;
+                    pattern.push_str(&fancy_regex::escape(&c.to_string()));
+                }
             }
-            '*' => pattern.push_str(".*"),
-            '?' => pattern.push('.'),
-            c => {
-                literals += 1;
-                pattern.push_str(&fancy_regex::escape(&c.to_string()));
-            }
+            index += 1;
         }
-        index += 1;
+        if literals < 2 {
+            continue;
+        }
+        pattern.push('$');
+        let Ok(glob) = Regex::new(&pattern) else {
+            return Some(SECRET_NAMES[0]);
+        };
+        let name = SECRET_NAMES
+            .into_iter()
+            .find(|name| matches_fail_closed(&glob, name));
+        if name.is_some() {
+            return name;
+        }
     }
-    if literals < 2 {
-        return None;
-    }
-    pattern.push('$');
-    let Ok(glob) = Regex::new(&pattern) else {
-        return Some(SECRET_NAMES[0]);
-    };
-    SECRET_NAMES
-        .into_iter()
-        .find(|name| matches_fail_closed(&glob, name))
+    None
 }
 
-/// A glob class as a regex that lists the secret-name characters it accepts. The members never
-/// reach the regex: fancy-regex undoes an escape like `\x{7E}` inside a class, so `~~`, `--` and
-/// `&&` would still be set operators there.
-fn class_pattern(members: &[char], negated: bool) -> String {
+/// A glob class as a regex that lists the secret-name characters it accepts, and whether it
+/// accepts a single letter, in either or both cases. The members never reach the regex:
+/// fancy-regex undoes an escape like `\x{7E}` inside a class, so `~~`, `--` and `&&` would
+/// still be set operators there.
+fn class_pattern(members: &[char], negated: bool) -> (String, bool) {
     let mut ranges = Vec::new();
     let mut rest = members;
     while let [first, tail @ ..] = rest {
@@ -1106,23 +1145,21 @@ fn class_pattern(members: &[char], negated: bool) -> String {
         };
         if first > last {
             // A shell with locale collation reads `[a-Z]` as a real range.
-            return ".".to_owned();
+            return (".".to_owned(), false);
         }
         ranges.push(*first..=*last);
         rest = after;
     }
-    let accepted: String = SECRET_NAMES
-        .concat()
-        .chars()
-        .filter(|c| {
-            // Either case will do: `[!A-Z]` leaves out `V` but still accepts `v`.
-            [*c, c.to_ascii_uppercase()]
-                .iter()
-                .any(|cased| ranges.iter().any(|range| range.contains(cased)) != negated)
-        })
-        .collect();
+    let accepts = |c: &char| {
+        // Either case will do: `[!A-Z]` leaves out `V` but still accepts `v`.
+        [*c, c.to_ascii_uppercase()]
+            .iter()
+            .any(|cased| ranges.iter().any(|range| range.contains(cased)) != negated)
+    };
+    let accepted: String = SECRET_NAMES.concat().chars().filter(accepts).collect();
+    let is_literal = !negated && ('a'..='z').filter(accepts).count() == 1;
     // The space is in no secret name; it keeps a class that accepts nothing valid.
-    format!("[ {accepted}]")
+    (format!("[ {accepted}]"), is_literal)
 }
 
 #[cfg(not(windows))]
@@ -1929,6 +1966,15 @@ mod tests {
             "cat .en[^][]",
             "cat ~/.ss[g-i]/config",
             "cat ~/.aws/[c]redential[r-t]",
+            "cat .[e][n][v]",
+            "cat .[eE][nN][vV]",
+            "cat .en[[:alpha:]]",
+            "cat .en[[=v=]]",
+            "cat .en[[.v.]]",
+            "cat .[[=e=]nv",
+            "cat .en[=v]",
+            "f=.en[=v]; cat $f",
+            "docker run --mount=src=.en?",
         ] {
             assert_eq!(execute_outcome(command), PermissionOutcome::Deny, "{command}");
             assert_eq!(severity_of(command), BlockSeverity::Hard, "{command}");
@@ -1969,7 +2015,7 @@ mod tests {
 
     #[test]
     fn a_glob_with_fewer_than_two_literal_characters_is_not_read_as_a_secret_name() {
-        for command in ["grep -rn TODO *", "ls .*", "cat src/*.rs", "wc -l *.log", "ls pass*"] {
+        for command in ["grep -rn TODO *", "ls .*", "cat src/*.rs", "wc -l *.log", "ls pass*", "ls ????", "ls [a-z][a-z]*", "ls [!a][!b]*", "ls [[:alpha:]][[:alpha:]]*"] {
             assert_eq!(execute_outcome(command), PermissionOutcome::Approve, "{command}");
         }
     }
@@ -2019,7 +2065,7 @@ mod tests {
 
     #[test]
     fn carets_and_backticks_away_from_secret_names_are_approved() {
-        for command in ["grep '^env' src/x.rs", "echo `date`", "git show HEAD^:src/x.rs"] {
+        for command in ["grep '.[^e]*' src/x.rs", "grep '[^i]*[^a]' src/x.rs", "grep '^env' src/x.rs", "echo `date`", "git show HEAD^:src/x.rs"] {
             assert_eq!(execute_outcome(command), PermissionOutcome::Approve, "{command}");
             assert_eq!(severity_of(command), BlockSeverity::Soft, "{command}");
         }
