@@ -1,5 +1,6 @@
 pub mod gate;
 pub mod hook;
+mod rm_targets;
 
 use crate::types::{
     BlockSeverity, PermissionDecision, PermissionKind, PermissionOutcome, PermissionRequest,
@@ -221,21 +222,10 @@ fn decide_permission_inner(req: &PermissionRequest, ctx: &PolicyContext<'_>) -> 
                 BlockSeverity::Hard,
             );
         }
-        if let Some(stray) = stray_destructive_path(command, ctx.workspace_root) {
-            return deny(
-                format!(
-                    "destructive command names {stray}, which is outside the repo and outside temp"
-                ),
-                BlockSeverity::Hard,
-            );
-        }
-        if let Some(unresolvable) = unresolvable_target(command) {
-            return deny(
-                format!(
-                    "destructive command builds its target from {unresolvable}, so it cannot be confined to the repo — rewrite it with a literal path, or have the user authorise this one"
-                ),
-                BlockSeverity::Soft,
-            );
+        if matches_fail_closed(&DESTRUCTIVE, command) {
+            if let Some(blocked) = destructive_block(command, req.dirs.as_deref(), ctx.workspace_root) {
+                return blocked;
+            }
         }
     }
     // Last, so a Hard deny (secrets, hooks, git push, …) is never downgraded to these Soft ones.
@@ -269,6 +259,49 @@ fn decide_permission_inner(req: &PermissionRequest, ctx: &PolicyContext<'_>) -> 
         reason: format!("{} is allowed by bridge policy", req.kind.as_str()),
         severity: None,
     }
+}
+
+fn destructive_block(
+    command: &str,
+    dirs: Option<&[String]>,
+    workspace_root: Option<&str>,
+) -> Option<PermissionDecision> {
+    let folders = match dirs {
+        Some(dirs) if !dirs.is_empty() => dirs.to_vec(),
+        // An empty name stands for a folder nobody told the policy.
+        _ => vec![workspace_root.map(resolve_path).unwrap_or_default()],
+    };
+    let rm = rm_targets::judge(command, &folders, workspace_root);
+    let stray = rm.full_scan.then(|| stray_destructive_path(command, workspace_root)).flatten();
+    if let Some(stray) = stray {
+        return Some(deny(
+            format!("destructive command names {stray}, which is outside the repo and outside temp"),
+            BlockSeverity::Hard,
+        ));
+    }
+    if let Some(target) = rm.outside {
+        return Some(deny(
+            format!("rm targets {target}, which is not strictly inside the repo or temp, or is the repo's .git"),
+            BlockSeverity::Hard,
+        ));
+    }
+    let computed = rm.full_scan.then(|| unresolvable_target(command)).flatten();
+    if let Some(unresolvable) = computed {
+        return Some(deny(
+            format!(
+                "destructive command builds its target from {unresolvable}, so it cannot be confined to the repo — rewrite it with a literal path, or have the user authorise this one"
+            ),
+            BlockSeverity::Soft,
+        ));
+    }
+    rm.unresolved.map(|reason| {
+        deny(
+            format!(
+                "a command with rm has {reason}, so its targets cannot be confined to the repo — run rm on its own with literal paths, or have the user authorise this one"
+            ),
+            BlockSeverity::Soft,
+        )
+    })
 }
 
 fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
@@ -1936,7 +1969,7 @@ mod tests {
 
     #[test]
     fn a_glob_with_fewer_than_two_literal_characters_is_not_read_as_a_secret_name() {
-        for command in ["grep -rn TODO *", "ls .*", "cat src/*.rs", "rm -f *.log", "ls pass*"] {
+        for command in ["grep -rn TODO *", "ls .*", "cat src/*.rs", "wc -l *.log", "ls pass*"] {
             assert_eq!(execute_outcome(command), PermissionOutcome::Approve, "{command}");
         }
     }
@@ -2294,6 +2327,324 @@ mod tests {
         assert_eq!(workspace_decision("find / -name x -delete", "/repo").severity, Some(BlockSeverity::Hard));
         assert_eq!(workspace_decision("rm -rf build", "/repo").outcome, PermissionOutcome::Approve);
         assert_eq!(workspace_decision("echo $HOME", "/repo").outcome, PermissionOutcome::Approve);
+    }
+
+    /// The command that was refused: a patch script whose body names another worktree, run and
+    /// then removed.
+    fn patch_and_clean_up(body_line: &str) -> String {
+        format!(
+            r#"cat > /tmp/patch.py <<'PY'
+from pathlib import Path
+path = Path('/other/worktree/tests/resume.rs')
+text = path.read_text()
+new = '''cp "$root/a" "$root/b"
+tries=$((tries + 1))
+'''
+{body_line}
+PY
+python3 /tmp/patch.py
+rm /tmp/patch.py
+git -C /other/worktree diff --stat -- tests/resume.rs"#
+        )
+    }
+
+    fn assert_denied(command: &str, severity: BlockSeverity) {
+        let decision = workspace_decision(command, "/repo");
+        assert_eq!(decision.outcome, PermissionOutcome::Deny, "{command}");
+        assert_eq!(decision.severity, Some(severity), "{command}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_removal_inside_the_limits_is_allowed_whatever_else_the_command_names() {
+        let original = patch_and_clean_up("path.write_text(text.replace('x', new, 1))");
+        for command in [
+            original.as_str(),
+            "ls /usr/local; rm -rf build",
+            "cp /usr/local/x build/x && rm build/x",
+            "echo $HOME; rm -rf build",
+            "rm -f build/out.log 2>/dev/null",
+            "cd /usr/local && rm /tmp/x 2>/dev/null",
+            "rm -rf -- '/repo/a b' \"/repo/c d\" /repo/e\\ f",
+            "rm \\\n  -rf \\\n  build && ls /usr/local",
+            "rm '/repo/*.log' && ls /usr/local",
+            "rm build # don't touch /usr/local",
+            "if [ -f /etc/hosts ]; then rm -f build/x; fi",
+            "(cd build && rm -rf out) && ls /usr/local",
+            "sudo rm -rf /repo/build && ls /usr/local",
+            "bash <<'EOF'\nls /usr/local\nrm -rf /repo/build\nEOF",
+            "bash check.sh /usr/local; rm /tmp/x",
+            "cat > /tmp/a.py <<'A'\nprint('/usr/local')\nA\ncat > /tmp/b.py <<-B\n\tprint('/usr/local')\n\tB\nrm /tmp/a.py /tmp/b.py",
+        ] {
+            let decision = workspace_decision(command, "/repo");
+            assert_eq!(decision.outcome, PermissionOutcome::Approve, "{command}: {}", decision.reason);
+        }
+    }
+
+    #[test]
+    fn a_script_body_that_deletes_keeps_the_full_path_scan() {
+        for line in [
+            "import os; os.remove('/other/worktree/x')",
+            "import os; os.unlink('/other/worktree/x')",
+            "import os; os.rmdir('/other/worktree/x')",
+            "import os; os.removedirs('/other/worktree/x')",
+            "from os import remove; remove('/other/worktree/x')",
+            "import shutil; shutil.rmtree('/other/worktree')",
+            "path.unlink()",
+            "path.rmdir()",
+            "import subprocess; subprocess.run(['rm', '-rf', '/other/worktree'])",
+            "import os; os.symlink('/other/worktree', '/tmp/link')",
+        ] {
+            assert_denied(&patch_and_clean_up(line), BlockSeverity::Hard);
+        }
+        for (interpreter, body) in [
+            ("node", "fs.unlinkSync('/other/x')"),
+            ("node", "fs.rmSync('/other/x')"),
+            ("ruby", "File.delete('/other/x')"),
+            ("ruby", "FileUtils.rm_rf('/other/x')"),
+            ("perl", "unlink '/other/x';"),
+            ("perl", "remove_tree('/other/x');"),
+        ] {
+            assert_denied(&format!("{interpreter} <<'EOF'\n{body}\nEOF\nrm /tmp/x"), BlockSeverity::Hard);
+        }
+        assert_denied("rm /tmp/x; python3 -c \"import os; os.remove('/other/x')\"", BlockSeverity::Hard);
+        assert_denied("rm /tmp/x; node -e \"fs.unlinkSync('/other/x')\"", BlockSeverity::Hard);
+    }
+
+    #[test]
+    fn a_shell_script_body_with_a_removal_keeps_the_full_path_scan() {
+        for command in [
+            "cat > /tmp/s.sh <<'EOF'\nrm -rf /other/x\nEOF\nsh /tmp/s.sh; rm /tmp/s.sh",
+            "cat > /tmp/s.sh <<'EOF'\nr''m -rf /other/x\nEOF\nsh /tmp/s.sh; rm /tmp/s.sh",
+            "cat > /tmp/s.sh <<'EOF'\nx=r; ${x}m -rf /other/x\nEOF\n. /tmp/s.sh; rm /tmp/s.sh",
+            "cat <<'EOF' | sh\n${x}m -rf /other/x\nEOF\nrm /tmp/s.sh",
+            "docker exec -i box sh <<'EOF'\n${x}m -rf /other/x\nEOF\nrm /tmp/s.sh",
+            "cat <<'EOF' | ssh host\n${x}m -rf /other/x\nEOF\nrm /tmp/s.sh",
+        ] {
+            assert_denied(command, BlockSeverity::Hard);
+        }
+    }
+
+    #[test]
+    fn a_heredoc_fed_to_a_shell_has_the_limits_of_the_command_itself() {
+        for (command, severity) in [
+            ("bash <<'EOF'\nrm -rf /other/x\nEOF", BlockSeverity::Hard),
+            ("bash <<'EOF'\nrm -rf .git\nEOF", BlockSeverity::Hard),
+            ("sudo sh -eu <<'EOF'\ncd ..\nrm -rf x\nEOF", BlockSeverity::Hard),
+            ("cd ..; bash <<'EOF'\nrm -rf x\nEOF", BlockSeverity::Hard),
+            ("bash <<EOF\nrm -rf $target\nEOF", BlockSeverity::Soft),
+            ("bash <<'EOF'\nrm -rf 'x\nEOF", BlockSeverity::Soft),
+        ] {
+            assert_denied(command, severity);
+        }
+    }
+
+    #[test]
+    fn a_removal_of_the_repo_itself_or_its_git_folder_is_a_hard_block() {
+        for command in [
+            "rm -rf .",
+            "rm -rf ./",
+            "rm -rf build/..",
+            "rm -rf .git",
+            "rm -rf .GIT",
+            "rm -rf ./.git/",
+            "rm -rf .git/refs",
+            "rm -rf /repo/.git",
+            "rm -rf build /repo/.git",
+            "mv a b && rm -rf .git",
+        ] {
+            assert_denied(command, BlockSeverity::Hard);
+        }
+    }
+
+    #[test]
+    fn a_folder_in_temp_that_holds_the_repo_cannot_be_removed() {
+        let scratch = TempDir::new("holds-the-repo");
+        let holder = scratch.string();
+        let root = format!("{holder}/ws");
+        std::fs::create_dir_all(&root).unwrap();
+        for target in [&holder, &root] {
+            let decision = workspace_decision(&format!("rm -rf {target}"), &root);
+            assert_eq!(decision.severity, Some(BlockSeverity::Hard), "{target}");
+        }
+        #[cfg(unix)]
+        assert_eq!(
+            workspace_decision(&format!("rm -rf {holder}/other"), &root).outcome,
+            PermissionOutcome::Approve
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_temp_folder_itself_cannot_be_removed_even_inside_another_one() {
+        let temporary = path_string(&std::env::temp_dir());
+        assert_denied(&format!("rm -rf {temporary}"), BlockSeverity::Hard);
+    }
+
+    #[test]
+    fn a_target_the_shell_still_has_to_expand_is_a_soft_block() {
+        for command in [
+            "rm -f *.log",
+            "rm -f build/?",
+            "rm -f build/[ab]",
+            "rm -rf {build,dist}",
+            "rm -rf \"$DIR\"",
+            "rm -rf $'build'",
+            "rm -rf `cat list`",
+            "rm -rf =ls",
+            "rm -$FLAGS build",
+        ] {
+            assert_denied(command, BlockSeverity::Soft);
+        }
+    }
+
+    #[test]
+    fn a_command_with_rm_that_the_parser_cannot_follow_is_a_soft_block() {
+        for command in [
+            "rm 'build",
+            "rm \"build",
+            "rm build\\",
+            "rm build\r\nls",
+            "rm build\u{a0}x",
+            "f() { rm build; }; f",
+            "case x in x) rm build;; esac",
+            "rm build; echo $(ls)",
+            "rm build; diff <(ls a) b",
+            "rm build; cat <<'EOF'\nno end",
+            "cat <<EOF\n$(ls)\nEOF\nrm build",
+            "rm build; $CMD x",
+            "rm build)",
+            "(rm build",
+            "rm build >",
+        ] {
+            assert_denied(command, BlockSeverity::Soft);
+        }
+    }
+
+    #[test]
+    fn a_relative_target_is_judged_from_every_folder_the_command_may_be_in() {
+        for (command, severity) in [
+            ("cd /etc && rm -rf foo", BlockSeverity::Hard),
+            ("cd /etc || true; cd /repo; rm -rf foo", BlockSeverity::Hard),
+            ("cd ..; rm -rf foo", BlockSeverity::Hard),
+            ("cd && rm -rf foo", BlockSeverity::Hard),
+            ("cd ~ && rm -rf foo", BlockSeverity::Hard),
+            ("builtin cd /etc && rm -rf foo", BlockSeverity::Hard),
+            ("cd \"$DIR\" && rm -rf foo", BlockSeverity::Soft),
+            ("cd - && rm -rf foo", BlockSeverity::Soft),
+            ("eval 'cd build'; rm -rf foo", BlockSeverity::Soft),
+            ("pushd build && rm -rf foo", BlockSeverity::Soft),
+            ("for d in a b; do rm -rf foo; cd src; done", BlockSeverity::Soft),
+            ("export CDPATH=build; cd src && rm -rf foo", BlockSeverity::Soft),
+            ("HOME=build; rm -rf ~/foo", BlockSeverity::Hard),
+        ] {
+            assert_denied(command, severity);
+        }
+        assert_eq!(workspace_decision("cd build && rm -rf foo", "/repo").outcome, PermissionOutcome::Approve);
+    }
+
+    #[test]
+    fn a_relative_target_starts_from_the_calls_own_folders() {
+        let decide = |dirs: &[&str], command: &str, context: &PolicyContext<'_>| {
+            let mut request = execute_request(command);
+            request.dirs = Some(dirs.iter().map(|dir| (*dir).to_owned()).collect());
+            decide_permission(&request, context)
+        };
+        let context = workspace_ctx("/repo");
+        assert_eq!(decide(&["/repo/src"], "rm ../x", &context).outcome, PermissionOutcome::Approve);
+        assert_eq!(decide(&["/other"], "rm x", &context).severity, Some(BlockSeverity::Hard));
+        assert_eq!(decide(&["/repo", "/other"], "rm x", &context).severity, Some(BlockSeverity::Hard));
+        assert_eq!(decide(&["src"], "rm x", &context).severity, Some(BlockSeverity::Soft));
+        assert_eq!(execute_decision("rm x").severity, Some(BlockSeverity::Soft));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_target_through_an_outward_symlink_is_a_hard_block() {
+        let root = TempDir::new("relative-through-symlink");
+        symlink("/usr", &root.join("out"));
+        std::fs::create_dir(root.join("made")).unwrap();
+        for command in [
+            "rm -rf out",
+            "rm -rf out/",
+            "rm -rf out/lib",
+            "rm -rf out/../etc",
+            "cd out && rm -rf lib",
+            "rm -rf made/../out/lib",
+            "mkdir new && rm -rf new/../out/lib",
+        ] {
+            let decision = workspace_decision(command, &root.string());
+            assert_eq!(decision.severity, Some(BlockSeverity::Hard), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_disguised_removal_outside_the_limits_is_still_blocked() {
+        for command in [
+            r"rm /tmp/x; \rm -rf /other/x",
+            "rm /tmp/x; r''m -rf /other/x",
+            "rm /tmp/x; r\\\nm -rf /other/x",
+            "rm /tmp/x; /bin/rm -rf /other/x",
+            "rm /tmp/x; RM -rf /other/x",
+            "rm -rf /oth\"er\"/x",
+            "rm -rf /tmp/x/\\\n../../other/x",
+            "rm -rf \"/tmp/x\n\" /other/x",
+            "rm /tmp/x '' # it's\nrm -rf /other/x",
+            "rm -f -- -f /other/x",
+            "rm --interactive=never /tmp/x /other/x",
+            "rm /tmp/x >/dev/null /other/x",
+            "rm /tmp/x 2>&1 /other/x",
+            ">/dev/null rm /other/x",
+            "(rm -rf /other/x)",
+            "true && { rm -rf /other/x; }",
+            "! rm -rf /other/x",
+            "A=1 rm -rf /other/x",
+            "env A=1 rm -rf /other/x",
+            "sudo rm -rf /other/x",
+            "sudo -u root rm -rf /other/x",
+            "command rm -rf /other/x",
+            "rm -rf -x/../../other",
+            "rm -rf \"$X\" /other/x",
+            "cat <<A; rm -rf /other/x\nrm\nA",
+            "cd /other; rm /tmp/x -notes",
+            "cat <<'A B'\nA\nA B\nrm -rf /other/x",
+        ] {
+            assert_denied(command, BlockSeverity::Hard);
+        }
+    }
+
+    #[test]
+    fn a_removal_run_by_another_command_keeps_the_full_path_scan() {
+        for command in [
+            "rm /tmp/x; git -C /other/x rm -rf .",
+            "rm /tmp/x; ls /other/x | xargs -n1 rm",
+            "rm /tmp/x; sh -c 'rm -rf /other/x'",
+            "rm /tmp/x; sh -c 'r\"\"m -rf /other/x'",
+            "rm /tmp/x; A=r; sh -c \"${A}m -rf /other/x\"",
+            "rm /tmp/x; eval 'r\\m -rf /other/x'",
+            "rm /tmp/x; bash <<< 'rm -rf /other/x'",
+            "rm /tmp/x; A=r; B=m; timeout 5 $A$B -rf /other/x",
+            "rm /tmp/x; A=r; B=m; find /other/x -exec $A$B {} +",
+            "rm /tmp/x; mv /other/x /tmp/y",
+            "rm /tmp/x; find /other/x -delete",
+            "rm /tmp/x; tr''uncate -s0 /other/x",
+            "rm /tmp/x; unlink /other/x",
+            "ln -s /other/x link; rm -rf link/y",
+            "cp -P /other/x link; rm -rf link/y",
+            "cp /other/x link -R; rm -rf link/y",
+            "cp --archive /other/x link; rm -rf link/y",
+            "rsync -a /other/x link; rm -rf link/y",
+        ] {
+            assert_denied(command, BlockSeverity::Hard);
+        }
+        assert_eq!(workspace_decision("git rm -r src/old", "/repo").outcome, PermissionOutcome::Approve);
+    }
+
+    #[test]
+    fn a_command_without_rm_is_not_read_by_the_rm_parser() {
+        for command in ["mv a.{x,y} dist", "chmod -R u+w *", "git commit -m 'drop (old) dd call'"] {
+            assert_eq!(workspace_decision(command, "/repo").outcome, PermissionOutcome::Approve, "{command}");
+        }
     }
 
     #[test]
