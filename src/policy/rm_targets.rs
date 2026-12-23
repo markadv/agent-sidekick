@@ -13,8 +13,9 @@ use std::sync::LazyLock;
 /// Delete calls of Python, Node, Ruby and Perl, and a link made or copied in the same command:
 /// the link does not exist yet when its rm is judged.
 /// Known limit: this matches text, so a delete behind an alias, `getattr` or a built string is
-/// not recognised. A script file, a `sh -c` string and the input of `ssh` get the full scan only,
-/// which does not see a relative path.
+/// not recognised. These get the full scan only, which does not see a relative path: a script
+/// file, a `sh -c` string, a here-string or `echo` fed to a shell, the input of `ssh`, and an rm
+/// that another command runs (`timeout 5 rm`, `sudo -u root rm`).
 static NEEDS_FULL_SCAN: LazyLock<Regex> = LazyLock::new(|| {
     compile(concat!(
         r"(?<![a-z0-9_])(?:os\s*\.\s*remove|(?:unlink|rmdir)(?:sync)?(?![a-z0-9_])|rmsync|rmtree|removedirs|rimraf",
