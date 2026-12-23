@@ -985,24 +985,33 @@ const SECRET_NAMES: [&str; 8] = [
 
 /// The command as written, the shell spelling without quotes and backslashes (`.e''nv`,
 /// `.e\nv` are `.env` to the shell), the Windows spelling without quotes, and each glob word
-/// with its secret-name matches filled in (`.en?` is `.env`).
+/// with its secret-name matches filled in (`.en?` is `.env`). The same four again without the
+/// cmd and PowerShell escapes `^` and `` ` ``, when the command has any (`.e^nv` is `.env`).
 /// A variable spelling (`f=.en; cat ${f}v`) stays out of reach of any text scan.
 fn command_secret_spellings(command: &str) -> Vec<String> {
     let scrubbed = without_exclusion_globs(&without_data_heredocs(command));
-    let unquoted = shell_joined_word(&scrubbed);
-    let windows_unquoted = shell_joined_word_with(&scrubbed, true);
-    let globs_filled = unquoted
-        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>' | '='))
-        .filter(|word| word.contains(['*', '?', '[']))
-        .map(|word| {
-            word.split('/')
-                .map(|segment| secret_name_for_glob(segment).unwrap_or(segment))
-                .collect::<Vec<_>>()
-                .join("/")
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    vec![scrubbed, unquoted, windows_unquoted, globs_filled]
+    let mut texts = vec![scrubbed];
+    if texts[0].contains(['^', '`']) {
+        texts.push(texts[0].replace(['^', '`'], ""));
+    }
+    let mut spellings = Vec::new();
+    for text in texts {
+        let unquoted = shell_joined_word(&text);
+        let windows_unquoted = shell_joined_word_with(&text, true);
+        let globs_filled = unquoted
+            .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>' | '='))
+            .filter(|word| word.contains(['*', '?', '[']))
+            .map(|word| {
+                word.split('/')
+                    .map(|segment| secret_name_for_glob(segment).unwrap_or(segment))
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        spellings.extend([text, unquoted, windows_unquoted, globs_filled]);
+    }
+    spellings
 }
 
 /// The secret name a glob segment can match, if it has at least two literal characters:
@@ -1011,30 +1020,35 @@ fn secret_name_for_glob(segment: &str) -> Option<&'static str> {
     if !segment.contains(['*', '?', '[']) {
         return None;
     }
+    let characters: Vec<char> = segment.chars().collect();
     let mut pattern = String::from("(?i)^");
     let mut literals = 0;
-    let mut in_class = false;
-    for c in segment.chars() {
-        match c {
-            '[' if !in_class => {
-                in_class = true;
-                pattern.push('[');
+    let mut index = 0;
+    while index < characters.len() {
+        match characters[index] {
+            '[' => {
+                let mark = characters.get(index + 1);
+                let start = index + 1 + usize::from(matches!(mark, Some('!' | '^')));
+                // A `]` in first place is a member, not the end of the class.
+                let end = (start + 1..characters.len()).find(|&at| characters[at] == ']')?;
+                if mark == Some(&'^') {
+                    // Negation in bash, a plain member in dash: `.en[^a]` and `.en[^v]` can both be `.env`.
+                    pattern.push('.');
+                } else {
+                    pattern.push_str(&class_pattern(&characters[start..end], mark == Some(&'!')));
+                }
+                index = end;
             }
-            ']' if in_class => {
-                in_class = false;
-                pattern.push(']');
-            }
-            '!' if in_class && pattern.ends_with('[') => pattern.push('^'),
-            '*' if !in_class => pattern.push_str(".*"),
-            '?' if !in_class => pattern.push('.'),
-            _ if in_class => pattern.push_str(&fancy_regex::escape(&c.to_string())),
-            _ => {
+            '*' => pattern.push_str(".*"),
+            '?' => pattern.push('.'),
+            c => {
                 literals += 1;
                 pattern.push_str(&fancy_regex::escape(&c.to_string()));
             }
         }
+        index += 1;
     }
-    if in_class || literals < 2 {
+    if literals < 2 {
         return None;
     }
     pattern.push('$');
@@ -1044,6 +1058,38 @@ fn secret_name_for_glob(segment: &str) -> Option<&'static str> {
     SECRET_NAMES
         .into_iter()
         .find(|name| matches_fail_closed(&glob, name))
+}
+
+/// A glob class as a regex that lists the secret-name characters it accepts. The members never
+/// reach the regex: fancy-regex undoes an escape like `\x{7E}` inside a class, so `~~`, `--` and
+/// `&&` would still be set operators there.
+fn class_pattern(members: &[char], negated: bool) -> String {
+    let mut ranges = Vec::new();
+    let mut rest = members;
+    while let [first, tail @ ..] = rest {
+        let (last, after) = match tail {
+            ['-', last, after @ ..] => (last, after),
+            _ => (first, tail),
+        };
+        if first > last {
+            // A shell with locale collation reads `[a-Z]` as a real range.
+            return ".".to_owned();
+        }
+        ranges.push(*first..=*last);
+        rest = after;
+    }
+    let accepted: String = SECRET_NAMES
+        .concat()
+        .chars()
+        .filter(|c| {
+            // Either case will do: `[!A-Z]` leaves out `V` but still accepts `v`.
+            [*c, c.to_ascii_uppercase()]
+                .iter()
+                .any(|cased| ranges.iter().any(|range| range.contains(cased)) != negated)
+        })
+        .collect();
+    // The space is in no secret name; it keeps a class that accepts nothing valid.
+    format!("[ {accepted}]")
 }
 
 #[cfg(not(windows))]
@@ -1834,6 +1880,22 @@ mod tests {
             "cat ~/.ssh/id_r??",
             "cat ~/.aws/cred*",
             "cat /etc/pass[w]d",
+            "cat .en[a-z]",
+            "cat .en[!a]",
+            "cat .en[!a-c]",
+            "cat .en[V]",
+            "cat .en[-v]",
+            "cat .en[v-]",
+            "cat .en[]v]",
+            "cat .en[a-Z]",
+            "cat .en[!a-Z]",
+            "cat .en[!A-Z]",
+            "cat .en[!--Z]",
+            "cat .en[^a]",
+            "cat .en[^v]",
+            "cat .en[^][]",
+            "cat ~/.ss[g-i]/config",
+            "cat ~/.aws/[c]redential[r-t]",
         ] {
             assert_eq!(execute_outcome(command), PermissionOutcome::Deny, "{command}");
             assert_eq!(severity_of(command), BlockSeverity::Hard, "{command}");
@@ -1876,6 +1938,57 @@ mod tests {
     fn a_glob_with_fewer_than_two_literal_characters_is_not_read_as_a_secret_name() {
         for command in ["grep -rn TODO *", "ls .*", "cat src/*.rs", "rm -f *.log", "ls pass*"] {
             assert_eq!(execute_outcome(command), PermissionOutcome::Approve, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_list_of_hyphenated_names_is_not_read_as_a_secret_glob() {
+        for command in [
+            "echo {profiles:[view-only-store-profile]}",
+            r#"echo '{"profiles":["view-only","store-admin","read-write-all"]}'"#,
+            "echo [a-b]",
+            "echo items[]",
+        ] {
+            assert_eq!(execute_outcome(command), PermissionOutcome::Approve, "{command}");
+            assert_eq!(severity_of(command), BlockSeverity::Soft, "{command}");
+        }
+    }
+
+    #[test]
+    fn regex_set_operators_inside_a_glob_class_are_plain_characters() {
+        for command in ["cat .en[v~~v]", "cat .en[v--v]", "cat '.en'[v~~a-z]"] {
+            assert_eq!(execute_outcome(command), PermissionOutcome::Deny, "{command}");
+            assert_eq!(severity_of(command), BlockSeverity::Hard, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_glob_class_that_cannot_match_the_missing_letter_is_not_a_secret_name() {
+        for command in ["cat .en[a-c]", "cat .en[!vV]", "cat .en[!A-z]", "cat .en[-w]", "cat .en[a-]", "cat .en[~]"] {
+            assert_eq!(execute_outcome(command), PermissionOutcome::Approve, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_secret_name_split_by_cmd_or_powershell_escapes_is_denied() {
+        for command in [
+            r"type sec^rets\x.yaml",
+            "Get-Content .e`nv",
+            "type .e^n?",
+            "type .e^\"nv\"",
+            "Get-Content .e`n[v]",
+            r"type C:\Users\u\.s^sh\config",
+        ] {
+            assert_eq!(execute_outcome(command), PermissionOutcome::Deny, "{command}");
+            assert_eq!(severity_of(command), BlockSeverity::Hard, "{command}");
+        }
+    }
+
+    #[test]
+    fn carets_and_backticks_away_from_secret_names_are_approved() {
+        for command in ["grep '^env' src/x.rs", "echo `date`", "git show HEAD^:src/x.rs"] {
+            assert_eq!(execute_outcome(command), PermissionOutcome::Approve, "{command}");
+            assert_eq!(severity_of(command), BlockSeverity::Soft, "{command}");
         }
     }
 
