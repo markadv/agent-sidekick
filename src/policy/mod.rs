@@ -87,7 +87,7 @@ static SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"key[^/]{0,200}\.pem",
         // `.key` is also a field name, so in a command both `key`s must sit in one path word.
         // No lookaround here: it would move the match to the backtracking engine, whose limit denies.
-        r"key[^/\s;|&()<>=]{0,200}\.key(?:[^A-Za-z0-9_]|$)",
+        r"key[^/\s;|&()<>=]{0,200}\.key(?:[^A-Za-z]|$)",
         r"devin[\\/]config\.json",
         r"[\\/]etc[\\/](passwd|shadow)",
     ]
@@ -883,6 +883,7 @@ fn protected_kind_in(
 pub fn severity_of(subject: &str) -> BlockSeverity {
     let hard = is_git_push(subject)
         || matches_fail_closed(&GH_PR_PATTERN, subject)
+        || matches_fail_closed(&KEY_FILE_PATH, subject)
         || command_secret_spellings(subject).iter().any(|spelling| {
             SECRET_PATTERNS
                 .iter()
@@ -1948,11 +1949,13 @@ mod tests {
             "cat key\\ file.pem | head",
             "cat 'my-key (1).pem'",
             "cat keys/api-key.key | head",
+            "cat my-key.key_old",
         ] {
             assert_eq!(execute_outcome(command), PermissionOutcome::Deny, "{command}");
         }
         for path in ["/repo/my key.pem", "/repo/my-key (1).key"] {
             assert_eq!(decide_permission(&read_request(&[path]), &ctx()).outcome, PermissionOutcome::Deny, "{path}");
+            assert_eq!(severity_of(path), BlockSeverity::Hard, "{path}");
         }
     }
 
