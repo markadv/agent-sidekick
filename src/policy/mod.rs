@@ -84,7 +84,10 @@ static SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"secrets?/|secrets\\(?:[^|]|$)|secret\\(?:\*|[\w.%$-]{2}|$)|[\\/]secrets?\\",
         r"credentials?",
         r"secret[^/]{0,200}\.(json|ya?ml)",
-        r"[^/]{0,200}key[^/]{0,200}\.(pem|key)",
+        // A key file name is one path word, so code such as `TalkKey ... event.key` is not one.
+        r#"[^/\s;|&()<>=]{0,200}key[^/\s;|&()<>=]{0,200}\.(pem|key)(?![A-Za-z0-9_])"#,
+        // A name with spaces is one word only when quotes or the path itself bound it.
+        r#"(?:^|["'/])[^/"'\n;|&()<>=]{0,200}key[^/"'\n;|&()<>=]{0,200}\.(pem|key)(?:["']|$)"#,
         r"devin[\\/]config\.json",
         r"[\\/]etc[\\/](passwd|shadow)",
     ]
@@ -1914,6 +1917,26 @@ mod tests {
         ] {
             assert_eq!(execute_outcome(command), PermissionOutcome::Deny);
         }
+    }
+
+    #[test]
+    fn code_words_with_key_pass_while_key_file_names_stay_denied() {
+        for command in [
+            "python3 -c 'if mode == TalkKey: code = event.key_code'",
+            "grep -n 'TalkKey\\|event.key' src/input.ts",
+            "node -e 'const hotkey = 1; Object.keys(map)'",
+        ] {
+            assert_eq!(execute_outcome(command), PermissionOutcome::Approve, "{command}");
+        }
+        for command in [
+            "cat my-key.pem",
+            "cat tls/my-key.pem.bak",
+            "cat \"my key.pem\"",
+            "openssl rsa -in=server-key.pem -text",
+        ] {
+            assert_eq!(execute_outcome(command), PermissionOutcome::Deny, "{command}");
+        }
+        assert_eq!(decide_permission(&read_request(&["/repo/my key.pem"]), &ctx()).outcome, PermissionOutcome::Deny);
     }
 
     #[test]
