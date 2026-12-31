@@ -466,6 +466,7 @@ impl Pool {
 
     fn result_for_caller(&self, lane: &Lane, result: TurnResult) -> TurnResult {
         let mut without_text = result;
+        without_text.model = Some(lane.model.clone().unwrap_or_else(|| "cli-default".to_owned()));
         let mut full_text = without_text.text.take().unwrap_or_default();
         if without_text.status != TurnStatus::Done {
             return without_text;
@@ -685,6 +686,7 @@ fn same_turn(candidate: &Option<Turn>, turn: &Turn) -> bool {
 
 fn empty_result(status: TurnStatus) -> TurnResult {
     TurnResult {
+        model: None,
         status,
         stop_reason: None,
         summary: None,

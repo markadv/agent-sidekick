@@ -48,6 +48,7 @@ impl Pool {
                         &lane_ref,
                         &timer_turn,
                         TurnResult {
+                            model: None,
                             status: TurnStatus::Done,
                             stop_reason: Some("cancelled".to_owned()),
                             summary: None,
@@ -221,6 +222,7 @@ pub(crate) async fn close_quietly(client: Arc<dyn AgentClient>) {
 
 fn error_result(error: String, updates_tail: Option<Vec<serde_json::Value>>) -> TurnResult {
     TurnResult {
+        model: None,
         status: TurnStatus::Error,
         stop_reason: None,
         summary: None,

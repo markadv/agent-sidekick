@@ -404,6 +404,7 @@ mod tests {
 
     fn turn_result(stop_reason: &str) -> TurnResult {
         TurnResult {
+            model: None,
             status: TurnStatus::Done,
             stop_reason: Some(stop_reason.to_string()),
             summary: None,

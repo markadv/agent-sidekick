@@ -485,6 +485,7 @@ fn pick_model(
 
 pub(crate) fn error_result(error: String) -> TurnResult {
     TurnResult {
+        model: None,
         status: TurnStatus::Error,
         stop_reason: None,
         summary: None,

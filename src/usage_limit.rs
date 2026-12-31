@@ -47,6 +47,7 @@ mod tests {
 
     fn turn_result(status: TurnStatus) -> TurnResult {
         TurnResult {
+            model: None,
             status,
             stop_reason: None,
             summary: None,
