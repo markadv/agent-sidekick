@@ -6,7 +6,7 @@ use crate::cli::claude_tools::claude_permission_request;
 use crate::cli::TurnEnd;
 use crate::config::adapters::{ClaudeOptions, Dialect};
 use crate::policy::gate::GateRecord;
-use crate::policy::severity_of;
+use crate::policy::{severity_of, severity_of_paths};
 use crate::types::BlockSeverity;
 
 pub struct TurnArgsInput<'a> {
@@ -63,12 +63,17 @@ pub fn block_entry(
     cwd: Option<&str>,
 ) -> String {
     let req = claude_permission_request(tool_name, tool_input, cwd);
+    let recompute = if req.command.is_none() {
+        severity_of_paths
+    } else {
+        severity_of
+    };
     let target = match req.command {
         Some(command) => command,
         None => req.paths.unwrap_or_default().join(", "),
     };
     let subject = if target.is_empty() { tool_name } else { target.as_str() };
-    let severity = match severity.unwrap_or_else(|| severity_of(subject)) {
+    let severity = match severity.unwrap_or_else(|| recompute(subject)) {
         BlockSeverity::Hard => "HARD",
         BlockSeverity::Soft => "SOFT",
     };

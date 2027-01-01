@@ -31,7 +31,7 @@ use crate::agent_client::{
     AgentClient, BoxFuture, OnBlocked, OnExit, OnUpdate, PromptError, PromptOutcome,
 };
 use crate::policy::gate::PolicyGate;
-use crate::policy::{is_drive_relative, is_inside_workspace, real_path, severity_of};
+use crate::policy::{is_drive_relative, is_inside_workspace, real_path, severity_of, severity_of_paths};
 use crate::types::{
     BlockSeverity, PermissionDecision, PermissionKind, PermissionOutcome, PermissionRequest,
 };
@@ -750,7 +750,15 @@ fn upstream_deny_entry(shared: &Shared, session_id: &str, update: &Value) -> Opt
     let tool_call_id = update.get("toolCallId").and_then(Value::as_str)?;
     let remembered = lock(&shared.seen_tool_calls).get(&tool_call_key(session_id, tool_call_id));
     let target = deny_target(update, remembered.as_ref(), tool_call_id);
-    let severity = severity_name(severity_of(&target));
+    let names_paths = remembered.as_ref().is_some_and(|call| {
+        call.command.as_deref().unwrap_or("").is_empty()
+            && call.paths.as_ref().is_some_and(|paths| !paths.is_empty())
+    });
+    let severity = severity_name(if names_paths {
+        severity_of_paths(&target)
+    } else {
+        severity_of(&target)
+    });
     let kind = remembered
         .and_then(|call| call.kind)
         .unwrap_or_else(|| "tool".to_owned());
