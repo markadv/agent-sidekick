@@ -47,5 +47,12 @@
     "args": [],
     "hook_gate": true,
     "usage_limit_patterns": ["usage limit", "rate limit", "quota"]
+  },
+  {
+    "name": "kiro",
+    "transport": "acp",
+    "command": "kiro-cli",
+    "args": ["acp", "--agent-engine", "v3", "--workspace-trust", "untrusted"],
+    "usage_limit_patterns": ["usage limit", "rate limit", "quota", "credits"]
   }
 ]

@@ -772,7 +772,7 @@ fn agent_config_dirs() -> Vec<String> {
 /// The default folders, and the ones the agents read instead when these variables are set.
 fn agent_config_dirs_from(env: impl Fn(&str) -> Option<String>) -> Vec<String> {
     let home = home_dir();
-    let defaults = [".claude", ".claude-personal", ".pi/agent", ".config/opencode"]
+    let defaults = [".claude", ".claude-personal", ".pi/agent", ".config/opencode", ".kiro"]
         .map(|name| Some(format!("{home}/{name}")));
     let moved = [
         env("CLAUDE_CONFIG_DIR"),
@@ -780,6 +780,7 @@ fn agent_config_dirs_from(env: impl Fn(&str) -> Option<String>) -> Vec<String> {
         env("XDG_CONFIG_HOME").map(|dir| format!("{dir}/opencode")),
         env("OPENCODE_CONFIG_DIR"),
         env("OPENCODE_CONFIG"),
+        env("KIRO_HOME"),
     ]
     .map(|dir| dir.map(|dir| if is_home_prefixed(&dir) { format!("{home}{}", &dir[1..]) } else { dir }));
     defaults
@@ -1623,11 +1624,12 @@ mod tests {
             "CLAUDE_CONFIG_DIR" => Some("/moved/claude".to_owned()),
             "PI_CODING_AGENT_DIR" => Some("~/moved-pi".to_owned()),
             "OPENCODE_CONFIG" => Some("/moved/opencode.json".to_owned()),
+            "KIRO_HOME" => Some("/moved/kiro".to_owned()),
             "XDG_CONFIG_HOME" => Some("/moved/config".to_owned()),
             _ => None,
         });
         let moved_pi = format!("{}/moved-pi/extensions/x.ts", home());
-        for file in ["/moved/claude/settings.json", &moved_pi, "/moved/config/opencode/opencode.json", "/moved/opencode.json"] {
+        for file in ["/moved/claude/settings.json", &moved_pi, "/moved/config/opencode/opencode.json", "/moved/opencode.json", "/moved/kiro/agents/x.json"] {
             assert!(super::protected_kind_in(file, None, &dirs).is_some(), "{file}");
         }
         assert!(super::protected_kind_in("/moved/config/other/x", None, &dirs).is_none());
@@ -1636,8 +1638,8 @@ mod tests {
     }
 
     #[test]
-    fn the_files_that_make_pi_and_opencode_ask_are_protected() {
-        for file in [".pi/agent/extensions/agent-sidekick.ts", ".pi/agent/settings.json", ".config/opencode/opencode.json"] {
+    fn the_files_that_make_an_agent_ask_are_protected() {
+        for file in [".pi/agent/extensions/agent-sidekick.ts", ".pi/agent/settings.json", ".config/opencode/opencode.json", ".kiro/agents/kiro_default.json"] {
             let path = format!("{}/{file}", home());
             let edit = decide_permission(&edit_request(&[&path]), &ctx());
             assert_eq!(edit.outcome, PermissionOutcome::Deny, "edit {file}");

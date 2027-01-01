@@ -196,6 +196,7 @@ fn to_adapter(entry: &Value, index: usize, source: &str) -> Result<Adapter, Stri
                 "XDG_CONFIG_HOME",
                 "OPENCODE_CONFIG",
                 "OPENCODE_CONFIG_DIR",
+                "KIRO_HOME",
             ] {
                 if variables.contains_key(name) {
                     return Err(format!(
@@ -475,7 +476,7 @@ mod tests {
         );
 
         let acp: Vec<_> = adapters[2..].iter().map(|agent| (agent.name.as_str(), agent.transport)).collect();
-        assert_eq!(acp, vec![("devin", Transport::Acp), ("opencode", Transport::Acp), ("pi", Transport::Acp)]);
+        assert_eq!(acp, vec![("devin", Transport::Acp), ("opencode", Transport::Acp), ("pi", Transport::Acp), ("kiro", Transport::Acp)]);
     }
 
     #[test]
@@ -485,6 +486,7 @@ mod tests {
         let permission: Value = serde_json::from_str(&named("opencode").env["OPENCODE_PERMISSION"]).unwrap();
         assert_eq!(permission, json!({ "bash": "ask", "edit": "ask" }));
         assert!(named("pi").hook_gate);
+        assert_eq!(named("kiro").args, ["acp", "--agent-engine", "v3", "--workspace-trust", "untrusted"]);
     }
 
     #[test]
