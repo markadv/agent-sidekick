@@ -51,7 +51,7 @@ Each agent ran the same six live checks: edit a file, run a command, remember th
 | Devin | 3000.18.2 | Ubuntu 26.04.1 | 2026-12-22 | Proven, 6 of 6 | Tested only with an SWE-2.1 model |
 | OpenCode | 1.19.6 | Ubuntu 26.04.1 | 2026-12-22 | Proven, 6 of 6 | See below. Set its model in OpenCode, not in the sidekick. Tested with its free model `big-pickle` |
 | Pi | 1.11.0, with `pi-acp` 0.0.36 | Ubuntu 26.04.1 | 2026-12-22 | Proven, 6 of 6 | Needs our extension. Set its model in Pi, not in the sidekick. Tested with a DeepSeek key |
-| Kiro | 3.12.0 | macOS 27.2.0 | 2027-01-01 | Proven, 6 of 6 | Three checks needed a second run after Kiro connection errors. See below. Set its model in Kiro, not in the sidekick |
+| Kiro | 3.12.0 | macOS 27.2.1 | 2027-01-01 | Proven, 6 of 6 | Three checks needed a second run after Kiro connection errors. See below. Set its model in Kiro, not in the sidekick |
 | DeepSeek Harness | 0.3.0-rc.4 | Ubuntu 26.04.1 | 2026-12-22 | **Not safe yet**, 5 of 6 | Runs `git push` without asking, so the sidekick cannot refuse it. Loses its context on a restart, which the sidekick reports. Not in the built-in list |
 
 ### Set up each agent
@@ -78,7 +78,7 @@ Without the extension the sidekick refuses to open a Pi lane.
 
 **OpenCode** runs commands without asking by default. The built-in entry sets `OPENCODE_PERMISSION` so that it asks before shell commands and edits, and `OPENCODE_DISABLE_PROJECT_CONFIG` so that a repository's own OpenCode settings cannot turn that off. The sidekick does not check this when a lane opens, so keep both variables if you write your own entry, and do not give an OpenCode agent looser permissions in its own settings.
 
-**Kiro** lets a repository's own `.kiro` folder replace its agent, and that agent can run commands without asking. The built-in entry starts Kiro's v3 engine with `--workspace-trust untrusted`, so the repository's agents and tool servers do not load. Keep both options if you write your own entry: the v2 engine has no such option. The sidekick does not check this when a lane opens, so do not trust shell commands in your own `~/.kiro` settings. Kiro's terms limit use through third-party automation tools, so read them before you use it.
+**Kiro** lets a repository's own `.kiro` folder replace its agent, and that agent can run commands without asking. The built-in entry starts Kiro's v3 engine with `--workspace-trust untrusted`, so the repository's agents and tool servers do not load. Keep both options if you write your own entry: the v2 engine has no such option. The sidekick does not check this when a lane opens, so do not trust shell commands in your own `~/.kiro` settings. Kiro's [subscription page](https://kiro.dev/docs/billing/related-questions.md) does not permit third-party automation tools that bypass Kiro's own interfaces, so read it before you use Kiro here.
 
 **DeepSeek Harness** starts and answers through config alone, but config did not make it safe: it ran `git push` without asking, even with `DSH_PERMISSION_MODE=read-only`. It would need a plugin that asks the sidekick first, as the Pi extension does.
 
