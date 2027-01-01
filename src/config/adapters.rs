@@ -448,7 +448,7 @@ mod tests {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/config/agent-adapters.json");
         let adapters = load_adapters(Some(Path::new(path))).unwrap();
 
-        assert_eq!(adapters.len(), 5);
+        assert_eq!(adapters.len(), 6);
 
         let codex = &adapters[0];
         assert_eq!(codex.name, "codex");
@@ -502,7 +502,7 @@ mod tests {
     #[test]
     fn shipped_adapters_parse() {
         let adapters = load_adapters(None).unwrap();
-        assert_eq!(adapters.len(), 5);
+        assert_eq!(adapters.len(), 6);
         assert_eq!(adapters[0].name, "codex");
     }
 
