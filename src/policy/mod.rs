@@ -78,9 +78,9 @@ static ABSOLUTE_PATH: LazyLock<Regex> = LazyLock::new(|| {
 });
 static SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
-        // `.env` is also the start of words such as `os.environ`, so in a command no letter may follow it, except the first
-        // letter of `.envrc` and `.envbak`: `.envr*` opens `.envrc`. No lookaround.
-        r"\.env(?:[rb]|[^A-Za-z]|$)",
+        // `.env` is also the start of words such as `os.environ`, so in a command no letter may follow it, except the `s` of the
+        // `.envs/` folder and the first letter of `.envrc` and `.envbak`: `.envr*` opens `.envrc`. No lookaround.
+        r"\.env(?:[rbs]|[^A-Za-z]|$)",
         r"id_(rsa|ed25519)",
         r"\.ssh[\\/]",
         r"secrets?/|secrets\\(?:[^|]|$)|secret\\(?:\*|[\w.%$-]{2}|$)|[\\/]secrets?\\",
@@ -1995,6 +1995,7 @@ mod tests {
             "cat .en?",
             "cat .envr*",
             "cat .envb*",
+            "cat .envs/.production/.postgres",
         ] {
             assert_eq!(execute_outcome(command), PermissionOutcome::Deny, "{command}");
         }
