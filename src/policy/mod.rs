@@ -78,7 +78,8 @@ static ABSOLUTE_PATH: LazyLock<Regex> = LazyLock::new(|| {
 });
 static SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
-        r"(\.env|\.env\.)",
+        // `.env` is also the start of words such as `os.environ`, so a letter may not follow it (`.envrc`, `.envbak` stay secret). No lookaround.
+        r"\.env(?:rc|bak|[^A-Za-z]|$)",
         r"id_(rsa|ed25519)",
         r"\.ssh[\\/]",
         r"secrets?/|secrets\\(?:[^|]|$)|secret\\(?:\*|[\w.%$-]{2}|$)|[\\/]secrets?\\",
@@ -1973,6 +1974,25 @@ mod tests {
         ] {
             assert_eq!(severity_of(command), BlockSeverity::Soft, "{command}");
         }
+    }
+
+    #[test]
+    fn a_longer_word_that_starts_like_env_is_not_a_secret_file() {
+        assert_eq!(
+            execute_outcome("python3 -c 'import os; print(os.environ)'"),
+            PermissionOutcome::Approve
+        );
+        for command in [
+            "cat .env",
+            "cat .env.local",
+            "cat .envrc",
+            "cat .envbak",
+            "cat .env*",
+            "cat .en?",
+        ] {
+            assert_eq!(execute_outcome(command), PermissionOutcome::Deny, "{command}");
+        }
+        assert_eq!(decide_permission(&read_request(&["/repo/.env"]), &ctx()).outcome, PermissionOutcome::Deny);
     }
 
     #[test]
