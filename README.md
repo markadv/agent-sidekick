@@ -35,7 +35,7 @@ A **lane** is one long-lived conversation with one agent in one folder. Send to 
 
 ## Built in
 
-- **Five agents out of the box.** Codex, Claude Code, Devin, OpenCode and Pi, each tested live; see [Tested agents](#tested-agents). To use others, point `AGENT_SIDEKICK_ADAPTERS_FILE` at your own list; it replaces the built-in one, so keep the entries you still want. The shipped lists are in `config/`.
+- **Six agents out of the box.** Codex, Claude Code, Devin, OpenCode, Pi and Kiro, each tested live; see [Tested agents](#tested-agents). To use others, point `AGENT_SIDEKICK_ADAPTERS_FILE` at your own list; it replaces the built-in one, so keep the entries you still want. The shipped lists are in `config/`.
 - **Roles with fallbacks.** `config/agent-roles.json` maps a role to an ordered list of adapters. When the first one reports a usage limit, the next one takes the job.
 - **A command policy.** Every shell command the second agent wants to run passes through a hook that blocks destructive ones and reports each block back to you through `agent_status`.
 - **One shared daemon.** Many MCP clients connect to a single background server, which exits by itself after 15 idle minutes.
@@ -51,6 +51,7 @@ Each agent ran the same six live checks: edit a file, run a command, remember th
 | Devin | 3000.18.2 | Ubuntu 26.04.1 | 2026-12-22 | Proven, 6 of 6 | Tested only with an SWE-2.1 model |
 | OpenCode | 1.19.6 | Ubuntu 26.04.1 | 2026-12-22 | Proven, 6 of 6 | See below. Set its model in OpenCode, not in the sidekick. Tested with its free model `big-pickle` |
 | Pi | 1.11.0, with `pi-acp` 0.0.36 | Ubuntu 26.04.1 | 2026-12-22 | Proven, 6 of 6 | Needs our extension. Set its model in Pi, not in the sidekick. Tested with a DeepSeek key |
+| Kiro | 3.12.0 | macOS 27.2.0 | 2027-01-01 | Proven, 6 of 6 | Three checks needed a second run after Kiro connection errors. See below. Set its model in Kiro, not in the sidekick |
 | DeepSeek Harness | 0.3.0-rc.4 | Ubuntu 26.04.1 | 2026-12-22 | **Not safe yet**, 5 of 6 | Runs `git push` without asking, so the sidekick cannot refuse it. Loses its context on a restart, which the sidekick reports. Not in the built-in list |
 
 ### Set up each agent
@@ -64,6 +65,7 @@ The built-in list already has an entry for each proven agent. Install the agent'
 | Devin | Install `devin` and sign in with it | None |
 | OpenCode | `npm install -g opencode-ai`. Its free models need no sign-in | None |
 | Pi | Install both packages and the extension below, then set up your model provider in `pi` | None, but the extension is required |
+| Kiro | Install `kiro-cli`, then run `kiro-cli login` | None |
 
 **Pi** never asks for permission by itself. Install both packages, then the extension that asks the sidekick before each tool runs:
 
@@ -75,6 +77,8 @@ mkdir -p ~/.pi/agent/extensions && agent-sidekick pi-extension > ~/.pi/agent/ext
 Without the extension the sidekick refuses to open a Pi lane.
 
 **OpenCode** runs commands without asking by default. The built-in entry sets `OPENCODE_PERMISSION` so that it asks before shell commands and edits, and `OPENCODE_DISABLE_PROJECT_CONFIG` so that a repository's own OpenCode settings cannot turn that off. The sidekick does not check this when a lane opens, so keep both variables if you write your own entry, and do not give an OpenCode agent looser permissions in its own settings.
+
+**Kiro** lets a repository's own `.kiro` folder replace its agent, and that agent can run commands without asking. The built-in entry starts Kiro's v3 engine with `--workspace-trust untrusted`, so the repository's agents and tool servers do not load. Keep both options if you write your own entry: the v2 engine has no such option. The sidekick does not check this when a lane opens, so do not trust shell commands in your own `~/.kiro` settings. Kiro's terms limit use through third-party automation tools, so read them before you use it.
 
 **DeepSeek Harness** starts and answers through config alone, but config did not make it safe: it ran `git push` without asking, even with `DSH_PERMISSION_MODE=read-only`. It would need a plugin that asks the sidekick first, as the Pi extension does.
 
@@ -109,11 +113,11 @@ An agent that speaks the [Agent Client Protocol](https://agentclientprotocol.com
 
 The command policy reads each command as text. It stops mistakes, not an agent that hides a path or a command on purpose, for example inside a shell variable.
 
-**Not tested yet:** Kiro, Gemini CLI, Copilot, Cursor, Qwen Code, Goose, Factory Droid, Amp, Kimi Code, Kilo, Cline, Mistral Vibe, Grok Build, Junie, Auggie and Antigravity.
+**Not tested yet:** Gemini CLI, Copilot, Cursor, Qwen Code, Goose, Factory Droid, Amp, Kimi Code, Kilo, Cline, Mistral Vibe, Grok Build, Junie, Auggie and Antigravity.
 
 ## Install
 
-You need the agent CLIs you want to use (`codex`, `claude`, `devin`, `opencode` or `pi-acp`) on your `PATH`.
+You need the agent CLIs you want to use (`codex`, `claude`, `devin`, `opencode`, `pi-acp` or `kiro-cli`) on your `PATH`.
 
 **Download a prebuilt binary.** The command below fetches the [latest release](https://github.com/markadv/agent-sidekick/releases/latest), picks the file for your machine and installs `agent-sidekick`. Paste it into a terminal.
 
