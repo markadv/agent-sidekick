@@ -78,8 +78,9 @@ static ABSOLUTE_PATH: LazyLock<Regex> = LazyLock::new(|| {
 });
 static SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
-        // `.env` is also the start of words such as `os.environ`, so a letter may not follow it (`.envrc`, `.envbak` stay secret). No lookaround.
-        r"\.env(?:rc|bak|[^A-Za-z]|$)",
+        // `.env` is also the start of words such as `os.environ`, so in a command no letter may follow it, except the first
+        // letter of `.envrc` and `.envbak`: `.envr*` opens `.envrc`. No lookaround.
+        r"\.env(?:[rb]|[^A-Za-z]|$)",
         r"id_(rsa|ed25519)",
         r"\.ssh[\\/]",
         r"secrets?/|secrets\\(?:[^|]|$)|secret\\(?:\*|[\w.%$-]{2}|$)|[\\/]secrets?\\",
@@ -101,6 +102,8 @@ static SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 
 /// A path the request names holds no code, so a `.key` name may have spaces or brackets.
 static KEY_FILE_PATH: LazyLock<Regex> = LazyLock::new(|| compile(r"(?i)key[^/]{0,200}\.key"));
+/// Nor can it hold `os.environ`, so `.envprod` or `.envs/` there is still a secret.
+static ENV_FILE_PATH: LazyLock<Regex> = LazyLock::new(|| compile(r"(?i)\.env"));
 
 fn compile(pattern: &str) -> Regex {
     // JS \b is an ASCII word boundary; the Unicode one here is not, so the patterns spell
@@ -183,11 +186,12 @@ fn decide_permission_inner(req: &PermissionRequest, ctx: &PolicyContext<'_>) -> 
         })
         .next()
         .or_else(|| {
-            req.paths
-                .iter()
-                .flatten()
-                .any(|path| matches_fail_closed(&KEY_FILE_PATH, path))
-                .then_some(&*KEY_FILE_PATH)
+            [&*KEY_FILE_PATH, &*ENV_FILE_PATH].into_iter().find(|pattern| {
+                req.paths
+                    .iter()
+                    .flatten()
+                    .any(|path| matches_fail_closed(pattern, path))
+            })
         })
     {
         return deny(
@@ -883,7 +887,7 @@ fn protected_kind_in(
 
 /// For a subject that is the request's paths, never a command.
 pub fn severity_of_paths(paths: &str) -> BlockSeverity {
-    if matches_fail_closed(&KEY_FILE_PATH, paths) {
+    if matches_fail_closed(&KEY_FILE_PATH, paths) || matches_fail_closed(&ENV_FILE_PATH, paths) {
         BlockSeverity::Hard
     } else {
         severity_of(paths)
@@ -1989,10 +1993,15 @@ mod tests {
             "cat .envbak",
             "cat .env*",
             "cat .en?",
+            "cat .envr*",
+            "cat .envb*",
         ] {
             assert_eq!(execute_outcome(command), PermissionOutcome::Deny, "{command}");
         }
-        assert_eq!(decide_permission(&read_request(&["/repo/.env"]), &ctx()).outcome, PermissionOutcome::Deny);
+        for path in ["/repo/.env", "/repo/.envprod", "/repo/.envs/.production"] {
+            assert_eq!(decide_permission(&read_request(&[path]), &ctx()).outcome, PermissionOutcome::Deny, "{path}");
+            assert_eq!(severity_of_paths(path), BlockSeverity::Hard, "{path}");
+        }
     }
 
     #[test]
