@@ -87,7 +87,7 @@ static SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"key[^/]{0,200}\.pem",
         // `.key` is also a field name, so in a command both `key`s must sit in one path word.
         // No lookaround here: it would move the match to the backtracking engine, whose limit denies.
-        r"key[^/\s;|&()<>=]{0,200}\.key(?:[^A-Za-z]|$)",
+        r"key[^/\s;|&()<>=]{0,200}\.key(?:store|bak|chain|tab|[^A-Za-z]|$)",
         r"devin[\\/]config\.json",
         r"[\\/]etc[\\/](passwd|shadow)",
     ]
@@ -880,10 +880,18 @@ fn protected_kind_in(
     in_config_dir.then_some(ProtectedKind::AgentConfig)
 }
 
+/// For a subject that is the request's paths, never a command.
+pub fn severity_of_paths(paths: &str) -> BlockSeverity {
+    if matches_fail_closed(&KEY_FILE_PATH, paths) {
+        BlockSeverity::Hard
+    } else {
+        severity_of(paths)
+    }
+}
+
 pub fn severity_of(subject: &str) -> BlockSeverity {
     let hard = is_git_push(subject)
         || matches_fail_closed(&GH_PR_PATTERN, subject)
-        || matches_fail_closed(&KEY_FILE_PATH, subject)
         || command_secret_spellings(subject).iter().any(|spelling| {
             SECRET_PATTERNS
                 .iter()
@@ -1534,7 +1542,7 @@ fn path_relative(from: &str, to: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        decide_permission, is_inside_workspace, severity_of, stray_destructive_path, PolicyContext,
+        decide_permission, is_inside_workspace, severity_of, severity_of_paths, stray_destructive_path, PolicyContext,
     };
     #[cfg(windows)]
     use super::real_path;
@@ -1950,12 +1958,20 @@ mod tests {
             "cat 'my-key (1).pem'",
             "cat keys/api-key.key | head",
             "cat my-key.key_old",
+            "cat android/app/my-upload-key.keystore",
+            "cp server-key.keybak /tmp/x",
         ] {
             assert_eq!(execute_outcome(command), PermissionOutcome::Deny, "{command}");
         }
         for path in ["/repo/my key.pem", "/repo/my-key (1).key"] {
             assert_eq!(decide_permission(&read_request(&[path]), &ctx()).outcome, PermissionOutcome::Deny, "{path}");
-            assert_eq!(severity_of(path), BlockSeverity::Hard, "{path}");
+            assert_eq!(severity_of_paths(path), BlockSeverity::Hard, "{path}");
+        }
+        for command in [
+            "python3 -c 'if mode == TalkKey: code = event.key_code'",
+            "cat > /tmp/a.py <<'EOF'\nif mode == TalkKey: code = event.key_code\nEOF",
+        ] {
+            assert_eq!(severity_of(command), BlockSeverity::Soft, "{command}");
         }
     }
 
